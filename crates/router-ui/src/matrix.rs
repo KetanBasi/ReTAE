@@ -125,7 +125,7 @@ fn cell(ui: &mut Ui, cx: &mut Ctx<'_>, i: usize, b: usize) {
         );
     }
     resp.on_hover_text(format!(
-        "{} → {}: {}",
+        "{} ➡ {}: {}",
         cx.snap.strips[i].config.label.as_str(),
         bus_name(cx.snap, b),
         if send.enabled {

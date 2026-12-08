@@ -5,7 +5,7 @@
 //! * Bus: name, channels, 3-band EQ, and for LAN buses the send settings and counters.
 
 use crate::strips::truncate;
-use crate::view::{Ctx, PRESETS, Target, bus_name, parse_ipv4, preset_name};
+use crate::view::{Ctx, Loaded, PRESETS, Target, bus_name, parse_ipv4, preset_name};
 use crate::widgets;
 use app_core::types::{Command, LinkState};
 use audio_types::{
@@ -49,18 +49,45 @@ pub fn drawer(ui: &mut Ui, cx: &mut Ctx<'_>, t: Target, height: f32) {
         });
 }
 
-/// Load the text boxes from the snapshot the first time a target is shown.
+/// Fill the text boxes from the snapshot when [`Loaded`] says they are out of date. While the
+/// daemon's values stay put, what the user is typing is left alone.
 fn reload_buffers(cx: &mut Ctx<'_>, t: Target) {
-    if cx.view.edit.loaded_for == Some(t) {
+    let now = match t {
+        Target::Strip(i) => {
+            let c = cx.snap.strips[usize::from(i)].config;
+            Loaded {
+                target: t,
+                label: c.label,
+                source: Some(c.source),
+                sink: None,
+            }
+        }
+        Target::Bus(i) => {
+            let c = cx.snap.buses[usize::from(i)].config;
+            let mut sink = c.sink;
+            if let SinkEndpoint::LanOut(tx) = &mut sink {
+                tx.channels = 0;
+            }
+            Loaded {
+                target: t,
+                label: c.label,
+                source: None,
+                sink: Some(sink),
+            }
+        }
+    };
+    // ? `replace` stores the new value and hands back the old one in a single step.
+    let before = cx.view.edit.loaded.replace(now).filter(|b| b.target == t);
+    let e = &mut cx.view.edit;
+    if before.is_none_or(|b| b.label != now.label) {
+        e.label = now.label.as_str().to_owned();
+    }
+    if before.is_some_and(|b| b.source == now.source && b.sink == now.sink) {
         return;
     }
-    let e = &mut cx.view.edit;
-    e.loaded_for = Some(t);
     match t {
         Target::Strip(i) => {
             let c = cx.snap.strips[usize::from(i)].config;
-            e.label = c.label.as_str().to_owned();
-            e.rx_channels = c.channels;
             e.rx = match c.source {
                 SourceEndpoint::LanIn(r) => r,
                 _ => LanRxConfig {
@@ -73,8 +100,6 @@ fn reload_buffers(cx: &mut Ctx<'_>, t: Target) {
         }
         Target::Bus(i) => {
             let c = cx.snap.buses[usize::from(i)].config;
-            e.label = c.label.as_str().to_owned();
-            e.tx_channels = c.channels;
             e.tx = match c.sink {
                 SinkEndpoint::LanOut(t) => t,
                 _ => LanTxConfig::default(),
@@ -98,7 +123,7 @@ fn title(ui: &mut Ui, cx: &mut Ctx<'_>, text: String) {
     ui.horizontal(|ui| {
         ui.heading(text);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let close = ui.add(Button::new("✕").small());
+            let close = ui.add(Button::new("✖").small());
             widgets::name(&close, WidgetType::Button, "Close inspector");
             if close.clicked() {
                 cx.view.drawer = None;

@@ -216,7 +216,7 @@ fn wire_bar(ui: &mut Ui, cx: &mut Ctx<'_>) -> f32 {
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(format!(
-                "{} → {}",
+                "{} ➡ {}",
                 truncate(label.as_str(), 14),
                 bus_name(cx.snap, usize::from(b))
             ))
@@ -257,7 +257,7 @@ fn wire_bar(ui: &mut Ui, cx: &mut Ctx<'_>) -> f32 {
             });
             cx.view.patch.selected = None;
         }
-        if ui.small_button("✕").on_hover_text("Close").clicked() {
+        if ui.small_button("✖").on_hover_text("Close").clicked() {
             cx.view.patch.selected = None;
         }
     });
@@ -664,7 +664,7 @@ fn strip_card(
     ui2.with_layout(Layout::right_to_left(Align::Center), |ui| {
         ui.spacing_mut().item_spacing = vec2(5.0, 0.0);
         ui.add_space(10.0);
-        let arrow = if expanded { "▴" } else { "▾" };
+        let arrow = if expanded { "⏶" } else { "⏷" };
         let e = ui.add(small_toggle(arrow, None));
         widgets::name(&e, WidgetType::Button, format!("Expand card strip {n}"));
         if e.clicked() {
@@ -838,7 +838,7 @@ fn strip_drawer(ui: &mut Ui, cx: &mut Ctx<'_>, i: usize, body: Rect) {
 
 fn inspector_button(ui: &mut Ui, cx: &mut Ctx<'_>, t: Target, name: String) {
     let open = cx.view.drawer == Some(t);
-    let b = ui.add(Button::new("Inspector ▸").selected(open));
+    let b = ui.add(Button::new("Inspector ⏵").selected(open));
     widgets::name(&b, WidgetType::Button, name);
     if b.clicked() {
         cx.view.drawer = if open { None } else { Some(t) };
@@ -892,7 +892,7 @@ fn bus_card(ui: &mut Ui, cx: &mut Ctx<'_>, b: usize, rect: Rect, sockets: &mut V
     badge(ui2, &bus_name(cx.snap, b), Color32::from_rgb(70, 110, 160));
     ui2.with_layout(Layout::right_to_left(Align::Center), |ui| {
         ui.spacing_mut().item_spacing = vec2(5.0, 0.0);
-        let arrow = if expanded { "▴" } else { "▾" };
+        let arrow = if expanded { "⏶" } else { "⏷" };
         let e = ui.add(small_toggle(arrow, None));
         widgets::name(&e, WidgetType::Button, format!("Expand card bus {n}"));
         if e.clicked() {

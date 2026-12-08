@@ -131,6 +131,8 @@ pub(crate) struct PlaybackState {
     channels: usize,
     adapter: Box<ClockDomainAdapter>,
     planar: Box<Planar>,
+    /// Underruns and overruns of `adapter` already added to the stream's `xruns`.
+    counted: u32,
 }
 
 impl PlaybackState {
@@ -144,6 +146,7 @@ impl PlaybackState {
             channels,
             adapter,
             planar: Box::new([[0.0; ENGINE_BLOCK_FRAMES]; MAX_CHANNELS]),
+            counted: 0,
         }
     }
 
@@ -193,12 +196,15 @@ impl PlaybackState {
             done += n;
         }
         counters.frames.fetch_add(frames as u64, Relaxed);
-        counters.xruns.store(
-            self.adapter
-                .underruns()
-                .wrapping_add(self.adapter.overruns()),
-            Relaxed,
-        );
+        // ? Add, never store: the device's own error callback counts into the same cell.
+        let total = self
+            .adapter
+            .underruns()
+            .wrapping_add(self.adapter.overruns());
+        counters
+            .xruns
+            .fetch_add(total.wrapping_sub(self.counted), Relaxed);
+        self.counted = total;
         counters
             .ppm_bits
             .store(self.adapter.drift_ppm().to_bits(), Relaxed);
@@ -272,6 +278,19 @@ mod tests {
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect()
+    }
+
+    #[test]
+    fn playback_keeps_the_dropouts_the_device_itself_reported() {
+        let (_engine, mut h) = create_engine();
+        let port = h.ports.acquire_output().unwrap();
+        let mut state = PlaybackState::new(port, 2, 8.0);
+        let counters = Counters::default();
+        counters.xruns.fetch_add(3, Relaxed); // what an error callback does
+        let mut out = [0.0_f32; 256];
+        state.render_samples(&mut out, 128, &counters);
+        state.render_samples(&mut out, 128, &counters);
+        assert_eq!(counters.xruns.load(Relaxed), 3);
     }
 
     #[test]

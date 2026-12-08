@@ -9,7 +9,7 @@ use crate::testing::FakeDaemon;
 use crate::view::{PILLAR_W, STRIP_W};
 use app_core::types::{Command, PeerState};
 use app_core::ui_state::{GraphicsSettings, LayoutMode, UiMode};
-use audio_types::{FixedStr, SinkEndpoint};
+use audio_types::{FixedStr, LanRxConfig, SinkEndpoint, SourceEndpoint};
 use egui::{Event, Modifiers, PointerButton, Pos2, ViewportId, ViewportInfo, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -410,6 +410,72 @@ fn the_inspector_edits_the_compressor_and_sends_one_dsp_command() {
         .collect();
     assert_eq!(dsp.len(), 1, "{dsp:?}");
     assert!(dsp[0].comp.enabled);
+}
+
+#[test]
+fn the_inspector_follows_outside_changes_and_forgets_unapplied_text_on_close() {
+    let (fake, mut h) = expert();
+    let lan_from = |ip| {
+        SourceEndpoint::LanIn(LanRxConfig {
+            source_ipv4: ip,
+            ..LanRxConfig::default()
+        })
+    };
+    h.get_by_label("Open inspector strip 1").click();
+    h.run_steps(3);
+    h.state_mut().view.edit.rx_ip = "10.0.0.9".into();
+    h.run_steps(3);
+    assert_eq!(
+        h.state().view.edit.rx_ip,
+        "10.0.0.9",
+        "typing is left alone"
+    );
+    // Reconfigured elsewhere (Simple tab, a profile): the boxes follow.
+    fake.edit(|s| s.strips[0].config.source = lan_from([192, 168, 0, 3]));
+    advance(&mut h, 5.0);
+    assert_eq!(h.state().view.edit.rx_ip, "192.168.0.3");
+    h.state_mut().view.edit.rx_ip = "10.0.0.9".into();
+    // A new name or channel count leaves the unapplied address alone.
+    fake.edit(|s| {
+        s.strips[0].config.label = FixedStr::from_str_trunc("Desk");
+        s.strips[0].config.channels = 1;
+    });
+    advance(&mut h, 10.0);
+    assert_eq!(h.state().view.edit.label, "Desk");
+    assert_eq!(h.state().view.edit.rx_ip, "10.0.0.9");
+    h.get_by_label("Close inspector").click();
+    h.run_steps(3);
+    h.get_by_label("Open inspector strip 1").click();
+    h.run_steps(3);
+    assert_eq!(h.state().view.edit.rx_ip, "192.168.0.3");
+}
+
+/// A symbol egui's built-in fonts lack is drawn as an empty box, which no widget test notices.
+#[test]
+fn every_symbol_in_the_ui_code_has_a_glyph() {
+    let ctx = egui::Context::default();
+    // Fonts are only loaded once a frame has run.
+    let _ = ctx.run(Default::default(), |_| {});
+    let sources = [
+        include_str!("app.rs"),
+        include_str!("inspector.rs"),
+        include_str!("matrix.rs"),
+        include_str!("patchbay.rs"),
+        include_str!("simple.rs"),
+        include_str!("strips.rs"),
+        include_str!("toolbar.rs"),
+        include_str!("view.rs"),
+        include_str!("widgets.rs"),
+    ];
+    let font = egui::FontId::proportional(14.0);
+    let missing: std::collections::BTreeSet<char> = sources
+        .iter()
+        .flat_map(|s| s.lines())
+        // Comments are not drawn.
+        .flat_map(|l| l.split("//").next().unwrap_or("").chars())
+        .filter(|&c| !c.is_ascii() && !ctx.fonts(|f| f.has_glyph(&font, c)))
+        .collect();
+    assert!(missing.is_empty(), "no glyph for {missing:?}");
 }
 
 #[test]

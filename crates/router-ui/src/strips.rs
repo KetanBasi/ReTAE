@@ -661,11 +661,11 @@ pub(crate) fn sink_picker(ui: &mut Ui, cx: &mut Ctx<'_>, b: usize) {
                     port: addr.port(),
                     ..LanTxConfig::default()
                 });
-                pick(ui, format!("→ {name}"), sink, 2);
+                pick(ui, format!("➡ {name}"), sink, 2);
             }
             pick(
                 ui,
-                "→ other machine (set in inspector)".into(),
+                "➡ other machine (set in inspector)".into(),
                 SinkEndpoint::LanOut(LanTxConfig::default()),
                 2,
             );
@@ -717,7 +717,7 @@ pub(crate) fn link_line(ui: &mut Ui, link: &LinkState) {
         }
         LinkState::Running => {
             ui.label(
-                RichText::new("● running")
+                RichText::new("⏺ running")
                     .small()
                     .color(Color32::from_rgb(70, 200, 100)),
             );

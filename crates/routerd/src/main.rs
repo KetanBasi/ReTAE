@@ -27,7 +27,7 @@ OPTIONS:
     --instance <NAME>        run next to another routerd (separate IPC name)
     --config-dir <DIR>       where profiles are kept
     --profile <NAME>         load this profile at start
-    --device-target-ms <MS>  buffer for non-master devices      (default: 8)
+    --device-target-ms <MS>  buffer for device inputs and outputs (default: 8)
     --recordings-dir <DIR>   where bus recordings go            (default: ~/Music/ReTAE)
     --record-format <FMT>    wav16, wav24, wav32f or flac       (default: wav24)
     --lan-control [PORT]     let paired devices control this mixer over the LAN,

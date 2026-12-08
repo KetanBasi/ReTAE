@@ -10,8 +10,8 @@
 //!  control:     Service (this module's handle): peers(), ping(), set_beacon(), set_targets()
 //! ```
 //!
-//! !! UNVERIFIED AGAINST VOICEMEETER. The PING0 layout, the type/function bytes and the VBAN-TEXT
-//! !! header below are written from the public VBAN protocol description, without a capture.
+//! !! UNVERIFIED AGAINST VOICEMEETER. The PING0 layout, the function/type bytes and the VBAN-TEXT
+//! !! header below are written from the official VBAN protocol specification, without a capture.
 //! !! PLAN.md §4.1 and §12 require a Wireshark check against a real VoiceMeeter before anyone
 //! !! relies on them: does it reply to our ping, does it accept our TEXT packets, does it read
 //! !! our identity? Everything here is therefore tolerant on input (short or odd payloads are
@@ -61,8 +61,10 @@ const MAX_PENDING_PINGS: usize = 32;
 const PENDING_TTL: Duration = Duration::from_secs(5);
 
 // SECTION: Wire constants
-const SERVICE_IDENTIFICATION: u8 = 0; // service type (header byte 5)
-const FUNCTION_PING0: u8 = 0; // service function (header byte 6)
+// ? The spec reuses the audio header: byte 5 (`format_nbs`) is the function and byte 6
+// ? (`format_nbc`) the service type. It reads backwards, but that is the order on the wire.
+const FUNCTION_PING0: u8 = 0; // service function (header byte 5)
+const SERVICE_IDENTIFICATION: u8 = 0; // service type (header byte 6)
 const FUNCTION_REPLY: u8 = 0x80; // OR-ed into the function of a reply
 const TEXT_UTF8: u8 = 0x10; // header byte 7 high nibble: UTF-8 text (0x00 = ASCII)
 
@@ -248,8 +250,8 @@ pub fn build_ping(
     write_header(
         &mut out,
         VbanSubProtocol::Service,
-        SERVICE_IDENTIFICATION,
         function,
+        SERVICE_IDENTIFICATION,
         0,
         stream,
         counter,
@@ -299,8 +301,8 @@ pub fn parse_service(data: &[u8]) -> Option<(ServiceHeader, &[u8])> {
         return None;
     }
     let header = ServiceHeader {
-        service_type: data[5],
-        function: data[6],
+        function: data[5],
+        service_type: data[6],
         stream_name: FixedStr::from_wire(&data[8..24]),
         counter: read_counter(data),
     };
@@ -780,6 +782,7 @@ impl ReplyLimiter {
 
 struct Pending {
     counter: u32,
+    dest: Ipv4Addr,
     sent: Instant,
 }
 
@@ -818,11 +821,18 @@ impl ServiceHandler {
         if header.is_reply() {
             // ! Never answer a reply: two responders would ping-pong forever.
             stats.replies_rx.fetch_add(1, Relaxed);
-            let rtt = self
-                .pending
-                .iter()
-                .find(|p| p.counter == header.counter)
-                .map(|p| now.duration_since(p.sent));
+            // ? A reply should echo our counter, but Voicemeeter (Potato 3.1.1.3) always
+            // ? answers 0. For a 0, take the newest ping that went their way, if it is recent:
+            // ? old entries are only pruned when the next ping is sent.
+            let answered = if header.counter == 0 {
+                self.pending.iter().rev().find(|p| {
+                    (p.dest == ip || p.dest.is_broadcast())
+                        && now.duration_since(p.sent) < PENDING_TTL
+                })
+            } else {
+                self.pending.iter().find(|p| p.counter == header.counter)
+            };
+            let rtt = answered.map(|p| now.duration_since(p.sent));
             self.note_peer(from, info, rtt, now);
             return;
         }
@@ -903,7 +913,11 @@ impl ServiceHandler {
         if self.pending.len() >= MAX_PENDING_PINGS {
             self.pending.remove(0);
         }
-        self.pending.push(Pending { counter, sent: now });
+        self.pending.push(Pending {
+            counter,
+            dest: *dest.ip(),
+            sent: now,
+        });
         if socket.send_to(&ping, dest).is_err() {
             self.shared.stats.send_errors.fetch_add(1, Relaxed);
         }
@@ -987,8 +1001,8 @@ mod tests {
         assert_eq!(pkt.len(), 28 + 676);
         assert_eq!(&pkt[..4], b"VBAN");
         assert_eq!(pkt[4], 0x60, "sub-protocol SERVICE, rate bits 0");
-        assert_eq!(pkt[5], 0, "service type: identification");
-        assert_eq!(pkt[6], 0, "function: ping, not a reply");
+        assert_eq!(pkt[5], 0, "function: ping, not a reply");
+        assert_eq!(pkt[6], 0, "service type: identification");
         assert_eq!(&pkt[8..20], b"VBAN Service");
         assert_eq!(&pkt[24..28], &[4, 3, 2, 1], "counter is little-endian");
         let p = &pkt[28..];
@@ -1007,9 +1021,23 @@ mod tests {
             0x0102_0304,
             &name(SERVICE_STREAM_NAME),
         );
-        assert_eq!(reply[6], 0x80);
-        assert_eq!(&reply[..6], &pkt[..6]);
-        assert_eq!(&reply[7..], &pkt[7..]);
+        assert_eq!(reply[5], 0x80);
+        assert_eq!(&reply[..5], &pkt[..5]);
+        assert_eq!(&reply[6..], &pkt[6..]);
+    }
+
+    /// Header bytes typed from the specification, not produced by our own builder: a builder
+    /// and parser that agree on the wrong order would pass every round-trip test.
+    #[test]
+    fn a_reply_laid_out_as_in_the_specification_is_recognised() {
+        let mut pkt = vec![0u8; 28 + 676];
+        pkt[..8].copy_from_slice(&[b'V', b'B', b'A', b'N', 0x60, 0x80, 0x00, 0x00]);
+        pkt[8..20].copy_from_slice(b"VBAN Service");
+        let (h, _) = parse_service(&pkt).unwrap();
+        assert!(h.is_ping() && h.is_reply());
+        // An unknown service type in byte 6 is not a ping.
+        pkt[6] = 0x20;
+        assert!(!parse_service(&pkt).unwrap().0.is_ping());
     }
 
     #[test]
@@ -1532,6 +1560,58 @@ mod tests {
         assert!(lim.allow(ip, t0));
         assert!(!lim.allow(ip, t0 + Duration::from_millis(100)));
         assert!(lim.allow(ip, t0 + Duration::from_millis(300)));
+    }
+
+    #[test]
+    fn a_reply_with_counter_zero_is_timed_against_the_newest_ping_sent_there() {
+        let (svc, mut h) = handler();
+        let (server, _peer, peer_addr) = pair();
+        for _ in 0..2 {
+            std::thread::sleep(Duration::from_millis(60));
+            svc.ping(peer_addr);
+            h.tick(Instant::now(), &server);
+        }
+        // What Voicemeeter does: counter 0, whatever we asked with.
+        let answer = build_ping(
+            &Identity::new("Voicemeeter"),
+            &[3; 16],
+            true,
+            0,
+            &name(SERVICE_STREAM_NAME),
+        );
+        deliver(
+            &mut h,
+            VbanSubProtocol::Service,
+            &answer,
+            peer_addr,
+            &server,
+        );
+        let rtt = svc.peers()[0].rtt.expect("a round trip");
+        assert!(rtt < Duration::from_millis(50), "newest ping: {rtt:?}");
+    }
+
+    #[test]
+    fn a_counter_zero_reply_long_after_the_ping_is_not_timed() {
+        let (svc, mut h) = handler();
+        let (server, _peer, peer_addr) = pair();
+        svc.ping(peer_addr);
+        let long_ago = Instant::now().checked_sub(PENDING_TTL * 2).unwrap();
+        h.tick(long_ago, &server);
+        let answer = build_ping(
+            &Identity::new("Voicemeeter"),
+            &[3; 16],
+            true,
+            0,
+            &name(SERVICE_STREAM_NAME),
+        );
+        deliver(
+            &mut h,
+            VbanSubProtocol::Service,
+            &answer,
+            peer_addr,
+            &server,
+        );
+        assert_eq!(svc.peers()[0].rtt, None);
     }
 
     #[test]

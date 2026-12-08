@@ -9,7 +9,7 @@ use app_core::types::{
 };
 use app_core::ui_state::{GraphicsSettings, UiLayout};
 use audio_types::{
-    LanRxConfig, LanTxConfig, MAX_BUSES, MAX_STRIPS, NetworkBufferPreset, SinkEndpoint,
+    FixedStr, LanRxConfig, LanTxConfig, MAX_BUSES, MAX_STRIPS, NetworkBufferPreset, SinkEndpoint,
     SourceEndpoint,
 };
 use platform_io::{AppInfo, DeviceInfo};
@@ -29,22 +29,34 @@ pub enum Target {
     Bus(u8),
 }
 
-/// Text buffers of the open inspector. Reloaded whenever the inspected strip or bus changes.
+/// What the inspector's text boxes were filled from. The name and the endpoint are compared
+/// apart, so that a change to one leaves unapplied typing in the other alone.
+#[derive(Clone, Copy, Debug)]
+pub struct Loaded {
+    pub target: Target,
+    pub label: FixedStr<24>,
+    /// Set for a strip.
+    pub source: Option<SourceEndpoint>,
+    /// Set for a bus, with the channel count of a LAN output zeroed: picking channels must not
+    /// reset the boxes.
+    pub sink: Option<SinkEndpoint>,
+}
+
+/// Text buffers of the open inspector. Reloaded when it is opened, when the inspected strip or
+/// bus changes, and when that one is reconfigured elsewhere (Simple tab, profile, our Apply).
 #[derive(Clone, Debug, Default)]
 pub struct EditBuffers {
-    pub loaded_for: Option<Target>,
+    pub loaded: Option<Loaded>,
     pub label: String,
     /// Receive side of a LAN strip, and the text boxes that feed it.
     pub rx: LanRxConfig,
     pub rx_name: String,
     pub rx_ip: String,
-    pub rx_channels: u8,
     /// Send side of a LAN bus.
     pub tx: LanTxConfig,
     pub tx_name: String,
     pub tx_ip: String,
     pub tx_port: String,
-    pub tx_channels: u8,
 }
 
 /// UI-only state that is not worth keeping in the daemon: which drawer is open, how many
@@ -319,7 +331,7 @@ pub fn describe_sink(sink: &SinkEndpoint, devices: &[DeviceInfo]) -> String {
         SinkEndpoint::VirtualMic { index } => format!("Virtual mic {}", u32::from(*index) + 1),
         SinkEndpoint::LanOut(c) => {
             let ip = c.peer_ipv4;
-            format!("LAN → {}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
+            format!("LAN ➡ {}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
         }
     }
 }

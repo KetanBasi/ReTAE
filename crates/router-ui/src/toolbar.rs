@@ -111,7 +111,7 @@ fn layout_toggle(ui: &mut Ui, cx: &mut Ctx<'_>) {
 }
 
 fn graphics_menu(ui: &mut Ui, cx: &mut Ctx<'_>) {
-    ui.menu_button("Graphics ▾", |ui| {
+    ui.menu_button("Graphics ⏷", |ui| {
         let cur = cx.gfx;
         for (name, preset) in [
             ("Rich", GraphicsSettings::RICH),
@@ -170,7 +170,7 @@ fn graphics_menu(ui: &mut Ui, cx: &mut Ctx<'_>) {
 }
 
 fn peers_menu(ui: &mut Ui, cx: &mut Ctx<'_>) {
-    ui.menu_button("Peers ▾", |ui| {
+    ui.menu_button("Peers ⏷", |ui| {
         let mut beacon = cx.snap.beacon;
         if ui.checkbox(&mut beacon, "Search for devices").changed() {
             cx.out.send(Command::Beacon { on: beacon });
@@ -220,8 +220,8 @@ fn quick_connect(cx: &mut Ctx<'_>, addr: std::net::SocketAddrV4) {
 
 fn profile_menu(ui: &mut Ui, cx: &mut Ctx<'_>) {
     let title = match &cx.snap.profile {
-        Some(p) => format!("Profile: {p} ▾"),
-        None => "Profile ▾".to_owned(),
+        Some(p) => format!("Profile: {p} ⏷"),
+        None => "Profile ⏷".to_owned(),
     };
     ui.menu_button(title, |ui| {
         for p in &cx.snap.profiles {

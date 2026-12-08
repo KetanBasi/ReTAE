@@ -86,78 +86,166 @@ impl FromStr for BackendKind {
 }
 
 /// Open the backend `kind` names. The mock's steering handle comes back with it.
+/// `output_ms` is how much audio a real backend keeps queued for an output device.
 fn make_backend(
     kind: BackendKind,
+    output_ms: f32,
 ) -> Result<(Box<dyn AudioBackend>, Option<MockControl>), DaemonError> {
     match kind {
         BackendKind::Mock => {
             let (backend, control) = MockBackend::new();
             Ok((Box::new(backend), Some(control)))
         }
-        BackendKind::PipeWire => pipewire_backend().map(|b| (b, None)),
-        BackendKind::Alsa => alsa_backend().map(|b| (b, None)),
-        BackendKind::Wasapi => wasapi_backend().map(|b| (b, None)),
+        BackendKind::PipeWire => pipewire_backend(output_ms).map(|b| (b, None)),
+        BackendKind::Alsa => alsa_backend(output_ms).map(|b| (b, None)),
+        BackendKind::Wasapi => wasapi_backend(output_ms).map(|b| (b, None)),
         BackendKind::Auto => {
             // ? On Windows there is one choice. On Linux, PipeWire first: it can also make
-            // ? virtual devices and capture one program; ALSA is the fallback for a machine
-            // ? without a PipeWire server. Every error is kept, so a person sees why nothing
-            // ? worked.
+            // ? virtual devices and capture one program; ALSA is the fallback.
             if cfg!(windows) {
-                return wasapi_backend().map(|b| (b, None));
+                return wasapi_backend(output_ms).map(|b| (b, None));
             }
-            match pipewire_backend() {
-                Ok(b) => Ok((b, None)),
-                Err(pw) => match alsa_backend() {
-                    Ok(b) => Ok((b, None)),
-                    Err(alsa) => Err(DaemonError::Start(format!(
-                        "no audio backend available (pipewire: {pw}; alsa: {alsa})"
-                    ))),
-                },
-            }
+            first_with_devices(
+                pipewire_backend(output_ms),
+                || alsa_backend(output_ms),
+                |b| !b.devices().is_empty(),
+                has_sound_card(),
+            )
+            .map(|b| (b, None))
         }
     }
 }
 
+/// Does the kernel see a sound card? Without one the file is missing or says "no soundcards".
+fn has_sound_card() -> bool {
+    std::fs::read_to_string("/proc/asound/cards").is_ok_and(|s| s.contains('['))
+}
+
+/// `auto` on Linux: PipeWire if it has anything to offer, otherwise ALSA. Every error is kept,
+/// so a person sees why nothing worked.
+// ? A PipeWire server can run next to PulseAudio without owning a single sound card (Ubuntu
+// ? 22.04). It answers happily and lists nothing, so "connected" alone is not enough.
+// ? ALSA lists `default` and `null` with or without a card, so its list cannot tell us whether
+// ? it is worth switching to; `sound_card` does.
+// ? Generic over the backend type only so that the choice can be tested without hardware.
+fn first_with_devices<B>(
+    pipewire: Result<B, DaemonError>,
+    alsa: impl FnOnce() -> Result<B, DaemonError>,
+    has_devices: impl Fn(&B) -> bool,
+    sound_card: bool,
+) -> Result<B, DaemonError> {
+    match pipewire {
+        Ok(pw) if has_devices(&pw) || !sound_card => Ok(pw),
+        // An empty PipeWire still beats nothing: it can create virtual devices.
+        Ok(pw) => Ok(alsa().unwrap_or(pw)),
+        Err(pw) => alsa().map_err(|alsa| {
+            DaemonError::Start(format!(
+                "no audio backend available (pipewire: {pw}; alsa: {alsa})"
+            ))
+        }),
+    }
+}
+
 #[cfg(windows)]
-fn wasapi_backend() -> Result<Box<dyn AudioBackend>, DaemonError> {
-    platform_io::WasapiBackend::connect(platform_io::WasapiOptions::default())
+fn wasapi_backend(output_ms: f32) -> Result<Box<dyn AudioBackend>, DaemonError> {
+    let options = platform_io::WasapiOptions {
+        output_target_ms: output_ms,
+        ..Default::default()
+    };
+    platform_io::WasapiBackend::connect(options)
         .map(|b| Box::new(b) as Box<dyn AudioBackend>)
         .map_err(|e| DaemonError::Start(format!("cannot reach Windows audio: {e}")))
 }
 
 #[cfg(not(windows))]
-fn wasapi_backend() -> Result<Box<dyn AudioBackend>, DaemonError> {
+fn wasapi_backend(_: f32) -> Result<Box<dyn AudioBackend>, DaemonError> {
     Err(DaemonError::Start(
         "WASAPI is only available on Windows".into(),
     ))
 }
 
 #[cfg(all(target_os = "linux", feature = "pipewire"))]
-fn pipewire_backend() -> Result<Box<dyn AudioBackend>, DaemonError> {
-    platform_io::PipeWireBackend::connect(platform_io::PipeWireOptions::default())
+fn pipewire_backend(output_ms: f32) -> Result<Box<dyn AudioBackend>, DaemonError> {
+    let options = platform_io::PipeWireOptions {
+        output_target_ms: output_ms,
+    };
+    platform_io::PipeWireBackend::connect(options)
         .map(|b| Box::new(b) as Box<dyn AudioBackend>)
         .map_err(|e| DaemonError::Start(format!("cannot reach PipeWire: {e}")))
 }
 
 #[cfg(not(all(target_os = "linux", feature = "pipewire")))]
-fn pipewire_backend() -> Result<Box<dyn AudioBackend>, DaemonError> {
+fn pipewire_backend(_: f32) -> Result<Box<dyn AudioBackend>, DaemonError> {
     Err(DaemonError::Start(
         "built without PipeWire (Linux only; rebuild with --features pipewire)".into(),
     ))
 }
 
 #[cfg(all(target_os = "linux", feature = "alsa"))]
-fn alsa_backend() -> Result<Box<dyn AudioBackend>, DaemonError> {
-    platform_io::AlsaBackend::connect(platform_io::AlsaOptions::default())
+fn alsa_backend(output_ms: f32) -> Result<Box<dyn AudioBackend>, DaemonError> {
+    let options = platform_io::AlsaOptions {
+        output_target_ms: output_ms,
+    };
+    platform_io::AlsaBackend::connect(options)
         .map(|b| Box::new(b) as Box<dyn AudioBackend>)
         .map_err(|e| DaemonError::Start(format!("cannot open ALSA: {e}")))
 }
 
 #[cfg(not(all(target_os = "linux", feature = "alsa")))]
-fn alsa_backend() -> Result<Box<dyn AudioBackend>, DaemonError> {
+fn alsa_backend(_: f32) -> Result<Box<dyn AudioBackend>, DaemonError> {
     Err(DaemonError::Start(
         "built without ALSA (Linux only; rebuild with --features alsa)".into(),
     ))
+}
+
+#[cfg(test)]
+mod backend_choice_tests {
+    use super::*;
+
+    /// A stand-in backend is just its device count.
+    fn pick(
+        pipewire: Result<u32, &str>,
+        alsa: Result<u32, &str>,
+        sound_card: bool,
+    ) -> Result<(u32, bool), DaemonError> {
+        let err = |m: &str| DaemonError::Start(m.into());
+        let asked = std::cell::Cell::new(false);
+        first_with_devices(
+            pipewire.map_err(err),
+            || {
+                asked.set(true);
+                alsa.map_err(err)
+            },
+            |&n| n > 0,
+            sound_card,
+        )
+        .map(|n| (n, asked.get()))
+    }
+
+    #[test]
+    fn auto_takes_the_first_backend_that_has_devices() {
+        assert_eq!(
+            pick(Ok(3), Ok(9), true).unwrap(),
+            (3, false),
+            "ALSA not touched"
+        );
+        assert_eq!(
+            pick(Ok(0), Ok(9), true).unwrap(),
+            (9, true),
+            "empty PipeWire"
+        );
+        assert_eq!(
+            pick(Ok(0), Ok(9), false).unwrap(),
+            (0, false),
+            "no sound card"
+        );
+        assert_eq!(pick(Ok(0), Err("no"), true).unwrap(), (0, true));
+        assert_eq!(pick(Err("no"), Ok(9), false).unwrap(), (9, true));
+        let e = pick(Err("down"), Err("gone"), true)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("down") && e.contains("gone"), "{e}");
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -263,7 +351,7 @@ impl Daemon {
         }
 
         let (engine, handles) = create_engine();
-        let (backend, mock) = make_backend(options.backend)?;
+        let (backend, mock) = make_backend(options.backend, options.device_target_ms)?;
         let backend_name = backend.name();
         let name = options.name.clone();
         let config_dir = options.config_dir.clone();

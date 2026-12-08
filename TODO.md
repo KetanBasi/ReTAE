@@ -5,10 +5,11 @@ Update in place: delete an item when done and put the result where noted (intero
 
 ## Needs real hardware or another machine
 PLAN §12 status: **all six items are still unproven**. 1–3 are under Android, 4 under Wi-Fi, 5 under VoiceMeeter interop, 6 under Windows.
-- [ ] **VoiceMeeter interop (§12.5)**, Wireshark against a real VoiceMeeter:
-  - our Int16/Int24/Float32 at 128 and 256 frames play, and its audio decodes here (fixtures: Int16 stereo 256, Float32 8 ch 44);
-  - it answers our VBAN-SERVICE ping, and the 676-byte PING0 layout in `service.rs` is right;
-  - it accepts our VBAN-TEXT (`0x40`, stream `Command1`); we answer its ping and identify correctly.
+- [ ] **VoiceMeeter interop (§12.5)**, the rest (its Int16 audio and its ping answer work, `docs/interop.md` §1):
+  - our Int16/Int24/Float32 at 128 and 256 frames play there; its Int24/Float32 and other packet sizes decode here;
+  - how VoiceMeeter lists us (it answers our ping);
+  - it accepts our VBAN-TEXT (`0x40`, stream `Command1`); we answer its ping and identify correctly;
+  - audio from VoiceMeeter out of a real output device on Linux, listened to.
 - [ ] **Windows, one combined session (S6, all of it compile-checked only)**; the step-by-step list is `docs/windows-testing.md`:
   - `cargo test -p platform-io --test wasapi_live -- --nocapture` (devices, tone through playback and device loopback, exclusive mode, reopen x many) and `cargo test -p net-vban`;
   - real device latency with `IAudioClient3` versus classic shared versus exclusive (the `detail()` string says which one a stream got, W2); is the "fill the buffer" playback policy (about two periods) acceptable or does it need a lower fill target;
@@ -36,19 +37,26 @@ PLAN §12 status: **all six items are still unproven**. 1–3 are under Android,
 - [ ] **Linux on real hardware (S5)**, with PipeWire and an actual card:
   - the VoiceMeeter ⇄ Linux table in `docs/interop.md` (also §12.5), measured with `router-cli probe <peer>`;
   - real device latency end to end, to decide whether a device-clocked master (P2) is worth building; `output_target_ms` of 8 ms may be tunable lower;
-  - rtkit promotion actually succeeds for the mixer and net threads (P7); `routerd` prints the outcome;
-  - the ALSA fallback with a real card (P6), including the 16-bit path, and `--backend auto` falling back to it with PipeWire stopped;
+  - rtkit promotion for the net threads (P7; the mixer thread was promoted on Ubuntu 22.04);
+  - the ALSA backend opening a `hw:` card directly (P6), including the 16-bit path (`alsa:default` through PulseAudio works, `docs/interop.md` §2);
   - unplugging a USB device while its stream is open (P10).
 
 ## Owner decisions waiting
+- **Default receive buffer**: Simple mode starts at Fast (12 ms). A real VoiceMeeter needs about 24 ms (`docs/interop.md` §1), so Fast glitches until the automatic buffer has risen, and again whenever it steps back down. Recommended: default to Medium.
+- **"Any sender" in the UI** (A3): the wildcard choices only accept addresses in `RxPolicy.allowed`, and no UI or CLI sends `Command::RxPolicy`, so they silently receive nothing. Either offer an "accept any sender" switch, or remove the wildcard choices and list only senders that were seen.
 - **J5**: get our Java into the APK by sending the feature to Makepad upstream, or by a post-build `uv run` script (javac + d8 + extra dex + apksigner)?
 - **Opus recording**: is Opus-in-Ogg wanted, given it forces `libopus`/cmake? (WAV and FLAC are done and need no C code.)
 - **LAN control scope**: is "paired controller can do everything `ControlApi` can" the intended trust model, or should pairing carry a read-only role? Should LAN control stay off until `--lan-control` is given (today's default)?
 - **Pairing UX**: a runtime pairing window needs a CLI verb and a UI button; say which you want first.
 
 ## Software, not blocked
+- [ ] **Say why nothing plays.** A stream that is not 48 kHz is dropped and counted (`wrong_rate`) but shown nowhere; `StreamStats` (xruns, clock) of device streams are not in any UI or in `router-cli status`. Adding snapshot fields needs a `PROTOCOL_VERSION` bump.
+- [ ] **`router-cli` cannot wire anything**: only the UI or a profile can assign sources and sinks. Add verbs for it.
+- [ ] Interop polish: VBAN-TEXT from Windows is refused by default (A3) and PING0 does not advertise the TEXT feature bit; our PING0 puts a marker in a reserved must-be-zero field and sends an empty host name on Linux.
+- [ ] UI traps: "other machine (set in inspector)" starts at 127.0.0.1:6980; Simple-mode choices are remembered as list positions, so they shift when the list changes; a second strip on the same stream reports "too many LAN streams"; the Peers quick connect enables no route.
+- [ ] ALSA device list: it opens every PCM while holding the control lock, shows duplicate names, and `sysdefault:CARD=…` and bare `default` ids fail to open.
 - [ ] Show a failed or stalled device stream in the control plane after hot-unplug instead of `Running` (P10, W6; the backends already report it through `AudioStream::detail()`). Follow a changed default device and reopen (W6).
-- [ ] Expose `WasapiOptions` (exclusive mode, output target) as a `routerd` flag and a profile field (W9).
+- [ ] Expose WASAPI exclusive mode as a `routerd` flag and a profile field (W9).
 - [ ] Graceful "close UI" for the tray instead of `Child::kill` (W8, needs the shutdown command of C5).
 - [ ] Packet-phase-independent fill estimate for the drift controller (D1): a step/phase tracker; Optimal only.
 - [ ] Rebind sockets after errors (N5); per-interface beacon targets (N6).

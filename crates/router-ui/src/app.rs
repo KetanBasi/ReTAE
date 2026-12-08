@@ -102,7 +102,7 @@ impl RouterApp {
                         Color32::from_rgb(235, 110, 90),
                     ),
                 };
-                ui.label(RichText::new(format!("● {text}")).color(color).small());
+                ui.label(RichText::new(format!("⏺ {text}")).color(color).small());
                 if let Some(n) = &model.notice {
                     ui.label(RichText::new(&n.text).small());
                 }
@@ -163,6 +163,10 @@ impl RouterApp {
                 narrow,
                 gfx,
             };
+            // A closed inspector forgets what was typed but never applied.
+            if cx.view.drawer.is_none() {
+                cx.view.edit.loaded = None;
+            }
             egui::TopBottomPanel::top("toolbar").show(ctx, |ui| toolbar::toolbar(ui, &mut cx));
             egui::CentralPanel::default().show(ctx, |ui| match snap.ui.mode {
                 UiMode::Simple => simple::simple(ui, &mut cx),

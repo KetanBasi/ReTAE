@@ -458,11 +458,11 @@ fn run_quad<const B: usize>(
             l[i] = lane[m * 2];
             r[i] = lane[m * 2 + 1];
         }
-        for k in 0..nb[m] {
+        for (k, band) in st.iter().take(nb[m]).enumerate() {
             for ch in 0..2 {
                 eqs[m].state[ch][idx[m][k]] = flush_state(State {
-                    z1: st[k].z1[m * 2 + ch],
-                    z2: st[k].z2[m * 2 + ch],
+                    z1: band.z1[m * 2 + ch],
+                    z2: band.z2[m * 2 + ch],
                 });
             }
         }
