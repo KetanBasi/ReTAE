@@ -4,13 +4,18 @@
 //! microVM where 1 ms sleeps sometimes wake 3 to 30 ms late; there the checks relax and say so.
 
 use app_core::ipc::{IpcServer, RemoteControl};
+use app_core::profile::Profile;
 use app_core::recorder::RecordFormat;
-use app_core::types::{Command, ControlError, DiscoveryState, LinkState, ProbeRequest};
+use app_core::spectrum::bin_of_hz;
+use app_core::types::{
+    Command, ControlError, DiscoveryState, IncomingStream, LinkState, OutgoingStream, ProbeRequest,
+    StateSnapshot, format_name,
+};
 use app_core::{ControlApi, DaemonConfig, LocalControl};
 use audio_engine::create_engine;
 use audio_types::{
-    FixedStr, LanRxConfig, LanTxConfig, NetworkBufferPreset, RouteSend, SinkEndpoint,
-    SourceEndpoint,
+    AnalyzerSource, BusId, FixedStr, LanRxConfig, LanTxConfig, NetworkBufferPreset, RouteSend,
+    SinkEndpoint, SourceEndpoint, StripDsp, StripId, default_eq,
 };
 use net_vban::service::{TextCommand, TextSender};
 use platform_io::{MockBackend, MockControl, Signal, TimerMaster};
@@ -264,6 +269,155 @@ fn bad_requests_are_refused_before_they_reach_the_engine() {
         rig.control.snapshot().unwrap().strips[0].config.gain_db,
         24.0
     );
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(rig.rejected(), 0);
+}
+
+#[test]
+fn a_strip_or_bus_is_reset_only_when_nothing_is_attached() {
+    let rig = Rig::new("reset");
+    let refused = |c: Command| {
+        assert!(
+            matches!(
+                rig.control.command(c.clone()),
+                Err(ControlError::Invalid(_))
+            ),
+            "{c:?} should be refused"
+        );
+    };
+    // The first strip and bus always stay; out-of-range numbers are bad requests.
+    refused(Command::ResetStrip { strip: 0 });
+    refused(Command::ResetBus { bus: 0 });
+    refused(Command::ResetStrip { strip: 16 });
+    refused(Command::ResetBus { bus: 16 });
+
+    // A shaped strip and bus with nothing attached go back to factory settings.
+    rig.cmd(Command::StripGain {
+        strip: 2,
+        gain_db: -9.0,
+    });
+    rig.cmd(Command::StripDsp {
+        strip: 2,
+        dsp: StripDsp {
+            limit_db: -6.0,
+            ..StripDsp::default()
+        },
+    });
+    rig.cmd(Command::BusGain {
+        bus: 2,
+        gain_db: -3.0,
+    });
+    rig.cmd(Command::ResetStrip { strip: 2 });
+    rig.cmd(Command::ResetBus { bus: 2 });
+    let snap = rig.control.snapshot().unwrap();
+    assert_eq!(snap.strips[2].config.gain_db, 0.0);
+    assert_eq!(
+        snap.strips[2].config.dsp.limit_db,
+        audio_types::LIMIT_OFF_DB
+    );
+    assert_eq!(snap.buses[2].config.gain_db, 0.0);
+    assert!(snap.strip_deletable(2) && snap.bus_deletable(2));
+
+    // A device, or a route into the bus, makes them refuse.
+    rig.cmd(Command::StripSource {
+        strip: 3,
+        source: rig.mic(),
+        channels: 2,
+    });
+    refused(Command::ResetStrip { strip: 3 });
+    assert!(!rig.control.snapshot().unwrap().strip_deletable(3));
+    rig.cmd(Command::Route {
+        strip: 1,
+        bus: 4,
+        send: RouteSend {
+            enabled: true,
+            gain_db: 0.0,
+            pre_fader: false,
+        },
+    });
+    refused(Command::ResetBus { bus: 4 });
+    rig.cmd(Command::BusSink {
+        bus: 5,
+        sink: rig.speakers(),
+        channels: 2,
+    });
+    refused(Command::ResetBus { bus: 5 });
+    // The reason is in words for the tooltip.
+    let snap = rig.control.snapshot().unwrap();
+    assert!(
+        snap.bus_delete_blocker(4)
+            .is_some_and(|s| s.contains("route"))
+    );
+    assert!(
+        snap.bus_delete_blocker(0)
+            .is_some_and(|s| s.contains("always"))
+    );
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(rig.rejected(), 0);
+}
+
+#[test]
+fn the_limiter_holds_the_speakers_below_its_ceiling() {
+    let rig = Rig::new("limiter");
+    rig.wire_sine_to_speakers();
+    wait_until("the full-level signal", Duration::from_secs(5), || {
+        rig.mock.capture("mock-out-1").peak > 0.45
+    });
+    // The 0.5 sine is -6 dBFS; a ceiling at -12 dB (0.251) must hold it down.
+    rig.cmd(Command::StripDsp {
+        strip: 0,
+        dsp: StripDsp {
+            limit_db: -12.0,
+            ..StripDsp::default()
+        },
+    });
+    std::thread::sleep(Duration::from_millis(250));
+    rig.mock.reset_capture("mock-out-1");
+    std::thread::sleep(Duration::from_millis(250));
+    let peak = rig.mock.capture("mock-out-1").peak;
+    let ceiling = 10f32.powf(-12.0 / 20.0);
+    assert!(
+        peak > 0.2 && peak <= ceiling * 1.001,
+        "peak {peak}, ceiling {ceiling}"
+    );
+    // Off again: the full level returns.
+    rig.cmd(Command::StripDsp {
+        strip: 0,
+        dsp: StripDsp::default(),
+    });
+    std::thread::sleep(Duration::from_millis(250));
+    rig.mock.reset_capture("mock-out-1");
+    wait_until("the full level again", Duration::from_secs(5), || {
+        rig.mock.capture("mock-out-1").peak > 0.45
+    });
+    assert_eq!(rig.rejected(), 0);
+}
+
+#[test]
+fn a_buss_tone_knobs_are_kept_apart_from_its_twelve_bands() {
+    let rig = Rig::new("tone");
+    let mut tone = audio_types::default_tone();
+    tone[0].enabled = true;
+    tone[0].gain_db = 6.0;
+    let mut eq = default_eq();
+    eq[7].enabled = true;
+    eq[7].gain_db = -5.0;
+    // A new bus has its equaliser off; the knobs only count once it is on.
+    rig.cmd(Command::BusEqOn { bus: 1, on: true });
+    rig.cmd(Command::BusEq { bus: 1, eq, tone });
+    let snap = rig.control.snapshot().unwrap();
+    assert_eq!(snap.buses[1].config.tone[0].gain_db, 6.0);
+    assert_eq!(
+        snap.buses[1].config.eq[7].gain_db, -5.0,
+        "the 12 bands are kept"
+    );
+    // The knobs replace the 12 bands while they are in use.
+    let live = audio_types::effective_eq(
+        &snap.buses[1].config.tone,
+        &snap.buses[1].config.eq,
+        snap.buses[1].config.eq_on,
+    );
+    assert!(live[0].enabled && !live[7].enabled);
     std::thread::sleep(Duration::from_millis(40));
     assert_eq!(rig.rejected(), 0);
 }
@@ -769,6 +923,608 @@ fn loopback(port: u16) -> SocketAddrV4 {
     SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)
 }
 
+/// An enabled incoming row: stream `name` from loopback into `strip`, 2 channels.
+fn incoming(strip: u8, name: &str) -> IncomingStream {
+    IncomingStream {
+        enabled: true,
+        config: LanRxConfig {
+            source_ipv4: [127, 0, 0, 1],
+            stream_name: FixedStr::from_str_trunc(name),
+            buffer: NetworkBufferPreset::Fast,
+            adaptive: false,
+        },
+        strip,
+        channels: 2,
+    }
+}
+
+/// An enabled outgoing row: `bus` to `port` on loopback as stream `name`.
+fn outgoing(bus: u8, port: u16, name: &str) -> OutgoingStream {
+    OutgoingStream {
+        enabled: true,
+        bus,
+        config: LanTxConfig {
+            peer_ipv4: [127, 0, 0, 1],
+            port,
+            stream_name: FixedStr::from_str_trunc(name),
+            ..LanTxConfig::default()
+        },
+    }
+}
+
+fn set_incoming(rig: &Rig, index: u8, stream: Option<IncomingStream>) {
+    rig.cmd(Command::SetIncoming { index, stream });
+}
+
+fn set_outgoing(rig: &Rig, index: u8, stream: Option<OutgoingStream>) {
+    rig.cmd(Command::SetOutgoing { index, stream });
+}
+
+fn route(rig: &Rig, strip: u8, bus: u8) {
+    rig.cmd(Command::Route {
+        strip,
+        bus,
+        send: RouteSend {
+            enabled: true,
+            gain_db: 0.0,
+            pre_fader: false,
+        },
+    });
+}
+
+/// strip 0 <- mock-in-1 (a sine) --> bus 0, with no sink of its own.
+fn sine_on_bus_0(rig: &Rig) {
+    rig.mock.set_signal(
+        "mock-in-1",
+        Signal::Sine {
+            freq_hz: 1000.0,
+            amp: 0.5,
+        },
+    );
+    route(rig, 0, 0);
+    rig.cmd(Command::StripSource {
+        strip: 0,
+        source: rig.mic(),
+        channels: 2,
+    });
+}
+
+fn failed_with(link: &LinkState, text: &str) -> bool {
+    matches!(link, LinkState::Failed(m) if m.contains(text))
+}
+
+#[test]
+fn an_incoming_row_takes_over_its_strip_and_gives_the_source_back() {
+    let rig = Rig::new("takeover");
+    rig.cmd(Command::StripSource {
+        strip: 2,
+        source: rig.mic(),
+        channels: 1,
+    });
+    assert!(rig.mock.is_open("mock-in-1"));
+    let snap = rig.control.snapshot().unwrap();
+    assert_eq!((snap.incoming.len(), snap.outgoing.len()), (16, 16));
+    assert_eq!(snap.strips[2].network_in, None);
+
+    let row = incoming(2, "Take");
+    set_incoming(&rig, 5, Some(row));
+    let snap = rig.control.snapshot().unwrap();
+    assert!(!rig.mock.is_open("mock-in-1"), "the own device was closed");
+    assert_eq!(snap.strips[2].network_in, Some(5));
+    assert_eq!(snap.strips[2].link, LinkState::Running);
+    assert!(snap.strips[2].stream.is_none());
+    // The strip's own source is kept.
+    assert_eq!(snap.strips[2].config.source, rig.mic());
+    assert_eq!(snap.strips[2].config.channels, 1);
+    assert_eq!(snap.incoming[5].stream, Some(row));
+    assert_eq!(snap.incoming[5].link, LinkState::Running);
+    assert_eq!(snap.incoming[5].facts, Default::default(), "no packet yet");
+    // The same row again changes nothing.
+    set_incoming(&rig, 5, Some(row));
+
+    // A new source chosen meanwhile is only remembered.
+    let line_in = SourceEndpoint::HardwareInput {
+        device_id: FixedStr::from_str_trunc("mock-in-2"),
+    };
+    rig.cmd(Command::StripSource {
+        strip: 2,
+        source: line_in,
+        channels: 2,
+    });
+    assert!(!rig.mock.is_open("mock-in-2"));
+    assert_eq!(
+        rig.control.snapshot().unwrap().strips[2].network_in,
+        Some(5)
+    );
+
+    // Switched off: the row stays in the table, the strip has its source again.
+    set_incoming(
+        &rig,
+        5,
+        Some(IncomingStream {
+            enabled: false,
+            ..row
+        }),
+    );
+    let snap = rig.control.snapshot().unwrap();
+    assert!(rig.mock.is_open("mock-in-2"));
+    assert_eq!(snap.strips[2].network_in, None);
+    assert_eq!(snap.strips[2].link, LinkState::Running);
+    assert_eq!(snap.incoming[5].link, LinkState::Idle);
+
+    // On, moved to another strip, then cleared.
+    set_incoming(&rig, 5, Some(row));
+    assert!(!rig.mock.is_open("mock-in-2"));
+    set_incoming(&rig, 5, Some(incoming(3, "Take")));
+    let snap = rig.control.snapshot().unwrap();
+    assert!(rig.mock.is_open("mock-in-2"), "strip 2 was given back");
+    assert_eq!(snap.strips[2].network_in, None);
+    assert_eq!(snap.strips[3].network_in, Some(5));
+    set_incoming(&rig, 5, None);
+    let snap = rig.control.snapshot().unwrap();
+    assert_eq!(snap.strips[3].network_in, None);
+    assert_eq!(snap.strips[3].link, LinkState::Idle);
+    assert_eq!(snap.incoming[5].stream, None);
+
+    // The rings all came back: far more open/close cycles than there are rings.
+    for _ in 0..40 {
+        set_incoming(&rig, 0, Some(incoming(2, "Take")));
+        set_incoming(&rig, 0, None);
+    }
+    assert!(rig.mock.is_open("mock-in-2"));
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(rig.rejected(), 0);
+}
+
+#[test]
+fn conflicting_incoming_rows_say_why_and_start_once_the_way_is_clear() {
+    let rig = Rig::new("conflict");
+    set_incoming(&rig, 0, Some(incoming(0, "A")));
+
+    // The same strip.
+    let second = rig.control.command(Command::SetIncoming {
+        index: 1,
+        stream: Some(incoming(0, "B")),
+    });
+    assert!(
+        matches!(second, Err(ControlError::Invalid(_))),
+        "{second:?}"
+    );
+    let snap = rig.control.snapshot().unwrap();
+    assert_eq!(snap.incoming[1].stream, Some(incoming(0, "B")));
+    assert!(
+        failed_with(&snap.incoming[1].link, "already fed by incoming stream 1"),
+        "{:?}",
+        snap.incoming[1].link
+    );
+    assert_eq!(snap.strips[0].network_in, Some(0));
+
+    // The same sender and name.
+    let third = rig.control.command(Command::SetIncoming {
+        index: 2,
+        stream: Some(incoming(4, "A")),
+    });
+    assert!(third.is_err());
+    let snap = rig.control.snapshot().unwrap();
+    assert!(
+        failed_with(
+            &snap.incoming[2].link,
+            "incoming stream 1 already receives \"A\" from 127.0.0.1"
+        ),
+        "{:?}",
+        snap.incoming[2].link
+    );
+    assert_eq!(
+        snap.strips[4].network_in, None,
+        "a failed row takes nothing"
+    );
+
+    // Clearing the row that was in the way starts the waiting ones.
+    set_incoming(&rig, 0, None);
+    let snap = rig.control.snapshot().unwrap();
+    assert_eq!(snap.incoming[1].link, LinkState::Running);
+    assert_eq!(snap.incoming[2].link, LinkState::Running);
+    assert_eq!(snap.strips[0].network_in, Some(1));
+    assert_eq!(snap.strips[4].network_in, Some(2));
+}
+
+#[test]
+fn the_row_that_was_running_still_wins_after_a_save_and_load() {
+    let rig = Rig::new("winner");
+    let refuse = |index, stream| {
+        let r = rig.control.command(Command::SetIncoming {
+            index,
+            stream: Some(stream),
+        });
+        assert!(r.is_err(), "row {index}: {r:?}");
+    };
+    // In both conflicts the higher row came first, so the lower one is the one refused: once
+    // over a strip, once over a sender and stream name.
+    set_incoming(&rig, 2, Some(incoming(1, "GameAudio")));
+    refuse(0, incoming(1, "Voice"));
+    set_incoming(&rig, 5, Some(incoming(4, "Same")));
+    refuse(3, incoming(6, "Same"));
+    rig.cmd(Command::SaveProfile {
+        name: "winner".into(),
+    });
+    rig.cmd(Command::LoadProfile {
+        name: "winner".into(),
+    });
+
+    let s = rig.control.snapshot().unwrap();
+    assert_eq!(s.incoming[2].link, LinkState::Running);
+    assert!(
+        failed_with(&s.incoming[0].link, "already fed by incoming stream 3"),
+        "{:?}",
+        s.incoming[0].link
+    );
+    assert_eq!(s.incoming[5].link, LinkState::Running);
+    assert!(
+        failed_with(&s.incoming[3].link, "incoming stream 6 already receives"),
+        "{:?}",
+        s.incoming[3].link
+    );
+    assert_eq!(
+        [1, 4, 6].map(|i: usize| s.strips[i].network_in),
+        [Some(2), Some(5), None]
+    );
+
+    // The refused rows are still on, and start once the way is clear.
+    set_incoming(&rig, 2, None);
+    set_incoming(&rig, 5, None);
+    let s = rig.control.snapshot().unwrap();
+    assert_eq!(s.incoming[0].link, LinkState::Running);
+    assert_eq!(s.incoming[3].link, LinkState::Running);
+}
+
+#[test]
+fn an_empty_stream_name_overlaps_every_name_from_that_sender() {
+    let rig = Rig::new("any-name");
+    let refused = |index, stream, text: &str| {
+        let r = rig.control.command(Command::SetIncoming {
+            index,
+            stream: Some(stream),
+        });
+        assert!(
+            matches!(&r, Err(ControlError::Invalid(m)) if m.contains(text)),
+            "expected {text:?}, got {r:?}"
+        );
+    };
+    set_incoming(&rig, 0, Some(incoming(2, "")));
+    refused(
+        1,
+        incoming(3, "Stream1"),
+        "incoming stream 1 already receives every stream from 127.0.0.1",
+    );
+    assert_eq!(rig.control.snapshot().unwrap().strips[3].network_in, None);
+
+    // The other way round: the named row is there first.
+    set_incoming(&rig, 0, None);
+    assert_eq!(
+        rig.control.snapshot().unwrap().incoming[1].link,
+        LinkState::Running
+    );
+    refused(
+        0,
+        incoming(2, ""),
+        "incoming stream 2 already receives \"Stream1\" from 127.0.0.1",
+    );
+
+    // Another sender is a different matter.
+    let mut other = incoming(5, "");
+    other.config.source_ipv4 = [127, 0, 0, 2];
+    set_incoming(&rig, 2, Some(other));
+    assert_eq!(
+        rig.control.snapshot().unwrap().incoming[2].link,
+        LinkState::Running
+    );
+}
+
+#[test]
+fn rows_without_an_address_and_old_style_endpoints_are_refused() {
+    let rig = Rig::new("refused");
+    rig.cmd(Command::StripSource {
+        strip: 0,
+        source: rig.mic(),
+        channels: 2,
+    });
+    rig.cmd(Command::BusSink {
+        bus: 0,
+        sink: rig.speakers(),
+        channels: 2,
+    });
+    let refused = |c: Command, text: &str| match rig.control.command(c) {
+        Err(ControlError::Invalid(m)) => assert!(m.contains(text), "{m}"),
+        other => panic!("expected a refusal with {text:?}, got {other:?}"),
+    };
+
+    let mut anyone = incoming(0, "A");
+    anyone.config.source_ipv4 = [0; 4];
+    refused(
+        Command::SetIncoming {
+            index: 0,
+            stream: Some(anyone),
+        },
+        "enter the sender's address",
+    );
+    let mut nowhere = outgoing(0, 9, "A");
+    nowhere.config.peer_ipv4 = [0; 4];
+    refused(
+        Command::SetOutgoing {
+            index: 0,
+            stream: Some(nowhere),
+        },
+        "enter the destination address",
+    );
+    let snap = rig.control.snapshot().unwrap();
+    assert_eq!(
+        snap.incoming[0].link,
+        LinkState::Failed("enter the sender's address".into())
+    );
+    assert!(failed_with(
+        &snap.outgoing[0].link,
+        "enter the destination address"
+    ));
+    // The strip kept its own source.
+    assert_eq!(snap.strips[0].network_in, None);
+    assert!(rig.mock.is_open("mock-in-1"));
+
+    // The old endpoint kinds change nothing and point at the tables.
+    refused(
+        Command::StripSource {
+            strip: 0,
+            source: SourceEndpoint::LanIn(incoming(0, "A").config),
+            channels: 2,
+        },
+        "incoming stream table",
+    );
+    refused(
+        Command::BusSink {
+            bus: 0,
+            sink: SinkEndpoint::LanOut(outgoing(0, 6980, "A").config),
+            channels: 2,
+        },
+        "outgoing stream table",
+    );
+    let snap = rig.control.snapshot().unwrap();
+    assert_eq!(snap.strips[0].config.source, rig.mic());
+    assert_eq!(snap.buses[0].config.sink, rig.speakers());
+    assert!(rig.mock.is_open("mock-in-1") && rig.mock.is_open("mock-out-1"));
+
+    // Rows, strips and buses that do not exist are not stored.
+    for c in [
+        Command::SetIncoming {
+            index: 16,
+            stream: None,
+        },
+        Command::SetIncoming {
+            index: 3,
+            stream: Some(incoming(16, "A")),
+        },
+        Command::SetOutgoing {
+            index: 3,
+            stream: Some(outgoing(16, 6980, "A")),
+        },
+    ] {
+        assert!(matches!(
+            rig.control.command(c),
+            Err(ControlError::Invalid(_))
+        ));
+    }
+    let snap = rig.control.snapshot().unwrap();
+    assert_eq!(snap.incoming[3].stream, None);
+    assert_eq!(snap.outgoing[3].stream, None);
+}
+
+#[test]
+fn several_outgoing_rows_share_a_bus_with_its_device() {
+    let rx = Rig::new("fan-rx");
+    let tx = Rig::new("fan-tx");
+    let port = rx.control.rx_port();
+    // Two incoming rows on two strips, each to its own output.
+    for (strip, name, out) in [(0, "One", "mock-out-1"), (1, "Two", "mock-out-2")] {
+        rx.cmd(Command::BusSink {
+            bus: strip,
+            sink: SinkEndpoint::HardwareOutput {
+                device_id: FixedStr::from_str_trunc(out),
+            },
+            channels: 2,
+        });
+        route(&rx, strip, strip);
+        set_incoming(&rx, strip, Some(incoming(strip, name)));
+    }
+
+    sine_on_bus_0(&tx);
+    tx.cmd(Command::BusSink {
+        bus: 0,
+        sink: tx.speakers(),
+        channels: 2,
+    });
+    set_outgoing(&tx, 0, Some(outgoing(0, port, "One")));
+    set_outgoing(&tx, 7, Some(outgoing(0, port, "Two")));
+
+    wait_until("audio on every path", Duration::from_secs(8), || {
+        tx.mock.capture("mock-out-1").peak > 0.4
+            && rx.mock.capture("mock-out-1").peak > 0.2
+            && rx.mock.capture("mock-out-2").peak > 0.2
+    });
+    let snap = tx.control.snapshot().unwrap();
+    assert_eq!(snap.buses[0].link, LinkState::Running);
+    for r in [0, 7] {
+        assert_eq!(snap.outgoing[r].link, LinkState::Running);
+        assert!(snap.outgoing[r].tx.is_some_and(|t| t.send_errors == 0));
+    }
+
+    // Taking the device away leaves both taps running.
+    tx.cmd(Command::BusSink {
+        bus: 0,
+        sink: SinkEndpoint::Unassigned,
+        channels: 2,
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    rx.mock.reset_capture("mock-out-1");
+    rx.mock.reset_capture("mock-out-2");
+    wait_until("audio without a device", Duration::from_secs(5), || {
+        rx.mock.capture("mock-out-1").peak > 0.2 && rx.mock.capture("mock-out-2").peak > 0.2
+    });
+
+    // Closing one row leaves the other alone.
+    set_outgoing(&tx, 0, None);
+    std::thread::sleep(Duration::from_millis(200));
+    rx.mock.reset_capture("mock-out-1");
+    rx.mock.reset_capture("mock-out-2");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(rx.mock.capture("mock-out-1").peak < 0.01, "still sending");
+    assert!(rx.mock.capture("mock-out-2").peak > 0.2);
+    assert_eq!(tx.control.snapshot().unwrap().outgoing[0].tx, None);
+    assert_eq!(tx.rejected(), 0);
+    assert_eq!(rx.rejected(), 0);
+}
+
+#[test]
+fn a_new_bus_width_restarts_the_buses_taps() {
+    let rx = Rig::new("width-rx");
+    let tx = Rig::new("width-tx");
+    let port = rx.control.rx_port();
+    let mut row = incoming(0, "Width");
+    row.channels = 8;
+    set_incoming(&rx, 0, Some(row));
+    sine_on_bus_0(&tx);
+    let mut out = outgoing(0, port, "Width");
+    // The wire carries as many channels as the bus has, up to 8.
+    out.config.channels = 8;
+    set_outgoing(&tx, 0, Some(out));
+    // And a recording of the same bus, to see what the mixer thinks its width is.
+    tx.cmd(Command::BusRecord {
+        bus: 0,
+        enabled: true,
+    });
+    wait_until("stereo takes", Duration::from_secs(10), || {
+        recorded_frames(&tx, 0) >= 4_800
+    });
+
+    let packets = |rig: &Rig| rig.control.snapshot().unwrap().outgoing[0].tx.unwrap();
+    wait_until("packets", Duration::from_secs(5), || {
+        packets(&tx).packets > 100
+    });
+    let before = packets(&tx).packets;
+
+    // 6 channels and no device: the tap alone decides the width.
+    tx.cmd(Command::BusSink {
+        bus: 0,
+        sink: SinkEndpoint::Unassigned,
+        channels: 6,
+    });
+    let after = packets(&tx).packets;
+    assert!(after < before, "a restarted sender counts from 0: {after}");
+    assert_eq!(
+        tx.control.snapshot().unwrap().outgoing[0].link,
+        LinkState::Running
+    );
+    wait_until("6-channel takes", Duration::from_secs(10), || {
+        recorded_frames(&tx, 0) >= 4_800 && packets(&tx).packets > 100
+    });
+
+    // The same width again does not restart the sender.
+    let before = packets(&tx).packets;
+    tx.cmd(Command::BusSink {
+        bus: 0,
+        sink: SinkEndpoint::Unassigned,
+        channels: 6,
+    });
+    assert!(packets(&tx).packets >= before);
+    tx.cmd(Command::BusRecord {
+        bus: 0,
+        enabled: false,
+    });
+    let widths: Vec<u16> = recorded_files(&tx, "wav")
+        .iter()
+        .map(|p| hound::WavReader::open(p).unwrap().spec().channels)
+        .collect();
+    assert!(widths.contains(&2) && widths.contains(&6), "{widths:?}");
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(tx.rejected(), 0);
+}
+
+#[test]
+fn a_saved_profile_restores_both_stream_tables() {
+    let rig = Rig::new("tables-profile");
+    rig.cmd(Command::StripSource {
+        strip: 1,
+        source: rig.mic(),
+        channels: 2,
+    });
+    let taken = incoming(1, "In");
+    let parked = IncomingStream {
+        enabled: false,
+        ..incoming(6, "Later")
+    };
+    // Nobody listens on this port: sending to it is harmless.
+    let out = outgoing(3, 9, "Out");
+    set_incoming(&rig, 4, Some(taken));
+    set_incoming(&rig, 9, Some(parked));
+    set_outgoing(&rig, 15, Some(out));
+    rig.cmd(Command::SaveProfile {
+        name: "tables".into(),
+    });
+    let saved = rig.control.snapshot().unwrap();
+
+    set_incoming(&rig, 4, None);
+    set_incoming(&rig, 9, None);
+    set_outgoing(&rig, 15, None);
+    set_incoming(&rig, 0, Some(incoming(0, "Other")));
+    assert!(rig.mock.is_open("mock-in-1"));
+
+    rig.cmd(Command::LoadProfile {
+        name: "tables".into(),
+    });
+    let loaded = rig.control.snapshot().unwrap();
+    let rows = |s: &StateSnapshot| {
+        let i: Vec<_> = s
+            .incoming
+            .iter()
+            .map(|r| (r.stream, r.link.clone()))
+            .collect();
+        let o: Vec<_> = s
+            .outgoing
+            .iter()
+            .map(|r| (r.stream, r.link.clone()))
+            .collect();
+        (i, o)
+    };
+    assert_eq!(rows(&loaded), rows(&saved));
+    assert_eq!(loaded.strips[1].network_in, Some(4));
+    assert_eq!(loaded.strips[1].config.source, rig.mic());
+    assert!(!rig.mock.is_open("mock-in-1"), "taken over, not opened");
+    set_incoming(&rig, 4, None);
+    assert!(rig.mock.is_open("mock-in-1"));
+}
+
+#[test]
+fn a_version_1_profile_with_lan_endpoints_loads_into_the_tables() {
+    let rig = Rig::new("migrate");
+    // What an old program saved: the streams sat on a strip and on a bus.
+    let mut old = Profile::default();
+    old.strips[2].source = SourceEndpoint::LanIn(incoming(2, "In").config);
+    old.buses[1].sink = SinkEndpoint::LanOut(outgoing(1, 9, "Out").config);
+    let text = app_core::profile::to_toml(&old)
+        .unwrap()
+        .replacen("version = 2", "version = 1", 1);
+    let dir = rig._dir.0.join("profiles");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("old.toml"), text).unwrap();
+
+    rig.cmd(Command::LoadProfile { name: "old".into() });
+    let s = rig.control.snapshot().unwrap();
+    assert_eq!(s.strips[2].config.source, SourceEndpoint::Unassigned);
+    assert_eq!(s.buses[1].config.sink, SinkEndpoint::Unassigned);
+    assert_eq!(s.incoming[0].stream, Some(incoming(2, "In")));
+    assert_eq!(s.incoming[0].link, LinkState::Running);
+    assert_eq!(s.strips[2].network_in, Some(0));
+    assert_eq!(s.outgoing[0].stream, Some(outgoing(1, 9, "Out")));
+    assert_eq!(s.outgoing[0].link, LinkState::Running);
+}
+
 #[test]
 fn remote_text_commands_obey_the_receive_policy() {
     let rig = Rig::new("text");
@@ -867,8 +1623,7 @@ fn a_remote_route_switch_keeps_the_sends_gain() {
         },
     });
     let dest = loopback(peer.control.rx_port());
-    // ? VoiceMeeter names the buses A1.. then B1..; B1 is our bus 5 only on a Potato layout,
-    // ? so ask for the first (A2 = Bus[1]).
+    // ? VoiceMeeter's A flags are our buses (A2 = Bus[1]); its B flags are not mapped.
     me.cmd(Command::PeerText {
         peer: dest,
         text: "Strip[0].A2=1;".into(),
@@ -929,59 +1684,13 @@ fn a_lan_stream_from_a_named_source_arrives_and_unnamed_senders_are_listed() {
         sink: rx.speakers(),
         channels: 2,
     });
-    rx.cmd(Command::Route {
-        strip: 0,
-        bus: 0,
-        send: RouteSend {
-            enabled: true,
-            gain_db: 0.0,
-            pre_fader: false,
-        },
-    });
-    rx.cmd(Command::StripSource {
-        strip: 0,
-        source: SourceEndpoint::LanIn(LanRxConfig {
-            source_ipv4: [127, 0, 0, 1],
-            stream_name: FixedStr::from_str_trunc("Link"),
-            buffer: NetworkBufferPreset::Fast,
-            adaptive: false,
-        }),
-        channels: 2,
-    });
+    route(&rx, 0, 0);
+    set_incoming(&rx, 0, Some(incoming(0, "Link")));
 
-    // The sender is another control in the same process: mic -> bus 0 -> LAN.
+    // The sender is another control in the same process: mic -> bus 0 -> outgoing row.
     let tx = Rig::new("lan-tx");
-    tx.mock.set_signal(
-        "mock-in-1",
-        Signal::Sine {
-            freq_hz: 1000.0,
-            amp: 0.5,
-        },
-    );
-    tx.cmd(Command::Route {
-        strip: 0,
-        bus: 0,
-        send: RouteSend {
-            enabled: true,
-            gain_db: 0.0,
-            pre_fader: false,
-        },
-    });
-    tx.cmd(Command::StripSource {
-        strip: 0,
-        source: tx.mic(),
-        channels: 2,
-    });
-    tx.cmd(Command::BusSink {
-        bus: 0,
-        sink: SinkEndpoint::LanOut(LanTxConfig {
-            peer_ipv4: [127, 0, 0, 1],
-            port: rx.control.rx_port(),
-            stream_name: FixedStr::from_str_trunc("Link"),
-            ..LanTxConfig::default()
-        }),
-        channels: 2,
-    });
+    sine_on_bus_0(&tx);
+    set_outgoing(&tx, 0, Some(outgoing(0, rx.control.rx_port(), "Link")));
 
     wait_until(
         "LAN audio at the receiver's speakers",
@@ -989,11 +1698,11 @@ fn a_lan_stream_from_a_named_source_arrives_and_unnamed_senders_are_listed() {
         || rx.mock.capture("mock-out-1").peak > 0.2,
     );
     wait_until("50 packets sent", Duration::from_secs(5), || {
-        tx.control.snapshot().unwrap().buses[0]
+        tx.control.snapshot().unwrap().outgoing[0]
             .tx
             .is_some_and(|t| t.packets > 50)
     });
-    let t = tx.control.snapshot().unwrap().buses[0]
+    let t = tx.control.snapshot().unwrap().outgoing[0]
         .tx
         .expect("sender stats");
     assert_eq!(t.send_errors, 0, "{t:?}");
@@ -1002,43 +1711,48 @@ fn a_lan_stream_from_a_named_source_arrives_and_unnamed_senders_are_listed() {
         lan.target_ms > 0.0 && lan.last_packet_ms_ago < 1000,
         "{lan:?}"
     );
+    // The row reports what is on the wire.
+    let facts = rx.control.snapshot().unwrap().incoming[0].facts;
+    assert_eq!(
+        (facts.sample_rate, facts.channels, facts.frames_per_packet),
+        (48_000, 2, 128),
+        "{facts:?}"
+    );
+    assert_eq!(format_name(facts.format), "Int16");
+    assert_eq!(
+        (facts.wrong_rate, facts.unsupported, facts.bad_payload),
+        (0, 0, 0)
+    );
 
     // Another sender with a different name is not routed anywhere: it is offered to the UI.
-    tx.cmd(Command::BusSink {
-        bus: 0,
-        sink: SinkEndpoint::Unassigned,
-        channels: 2,
-    });
-    tx.cmd(Command::BusSink {
-        bus: 1,
-        sink: SinkEndpoint::LanOut(LanTxConfig {
-            peer_ipv4: [127, 0, 0, 1],
-            port: rx.control.rx_port(),
-            stream_name: FixedStr::from_str_trunc("Stranger"),
-            ..LanTxConfig::default()
-        }),
-        channels: 2,
-    });
-    tx.cmd(Command::Route {
-        strip: 0,
-        bus: 1,
-        send: RouteSend {
-            enabled: true,
-            gain_db: 0.0,
-            pre_fader: false,
-        },
-    });
+    set_outgoing(&tx, 0, None);
+    set_outgoing(&tx, 1, Some(outgoing(1, rx.control.rx_port(), "Stranger")));
+    route(&tx, 0, 1);
     wait_until("the stranger to be listed", Duration::from_secs(5), || {
-        rx.control
-            .snapshot()
-            .unwrap()
-            .seen_senders
-            .iter()
-            .any(|s| s.stream_name == "Stranger" && s.ip == [127, 0, 0, 1])
+        rx.control.snapshot().unwrap().seen_senders.iter().any(|s| {
+            s.stream_name == "Stranger"
+                && s.ip == [127, 0, 0, 1]
+                && format_name(s.format) == "Int16"
+        })
     });
     assert_eq!(
         rx.control.snapshot().unwrap().discovery,
         DiscoveryState::Off
+    );
+
+    // Closing the row leaves no stale figures behind on its strip.
+    set_incoming(&rx, 0, None);
+    wait_until(
+        "the jitter figures to clear",
+        Duration::from_secs(3),
+        || {
+            let l = rx.control.meters().unwrap().lan_rx[0];
+            l.buffer_ms == 0.0
+                && l.target_ms == 0.0
+                && l.drift_ppm == 0.0
+                && (l.packets_lost, l.packets_late, l.underruns) == (0, 0, 0)
+                && l.last_packet_ms_ago == u32::MAX
+        },
     );
 }
 #[test]
@@ -1052,25 +1766,11 @@ fn the_mixer_follows_the_receive_streams_target_when_the_packet_size_is_learned(
         sink: rx.speakers(),
         channels: 2,
     });
-    rx.cmd(Command::Route {
-        strip: 0,
-        bus: 0,
-        send: RouteSend {
-            enabled: true,
-            gain_db: 0.0,
-            pre_fader: false,
-        },
-    });
-    rx.cmd(Command::StripSource {
-        strip: 0,
-        source: SourceEndpoint::LanIn(LanRxConfig {
-            source_ipv4: [127, 0, 0, 1],
-            stream_name: FixedStr::from_str_trunc("Tune"),
-            buffer: NetworkBufferPreset::Optimal,
-            adaptive: true,
-        }),
-        channels: 2,
-    });
+    route(&rx, 0, 0);
+    let mut row = incoming(0, "Tune");
+    row.config.buffer = NetworkBufferPreset::Optimal;
+    row.config.adaptive = true;
+    set_incoming(&rx, 0, Some(row));
     wait_until("the attach-time target", Duration::from_secs(3), || {
         (rx.control.meters().unwrap().lan_rx[0].target_ms - 6.0).abs() < 0.1
     });
@@ -1083,31 +1783,15 @@ fn the_mixer_follows_the_receive_streams_target_when_the_packet_size_is_learned(
             amp: 0.5,
         },
     );
-    tx.cmd(Command::Route {
-        strip: 0,
-        bus: 0,
-        send: RouteSend {
-            enabled: true,
-            gain_db: 0.0,
-            pre_fader: false,
-        },
-    });
+    route(&tx, 0, 0);
     tx.cmd(Command::StripSource {
         strip: 0,
         source: tx.mic(),
         channels: 2,
     });
-    tx.cmd(Command::BusSink {
-        bus: 0,
-        sink: SinkEndpoint::LanOut(LanTxConfig {
-            peer_ipv4: [127, 0, 0, 1],
-            port: rx.control.rx_port(),
-            stream_name: FixedStr::from_str_trunc("Tune"),
-            frames_per_packet: 256,
-            ..LanTxConfig::default()
-        }),
-        channels: 2,
-    });
+    let mut out = outgoing(0, rx.control.rx_port(), "Tune");
+    out.config.frames_per_packet = 256;
+    set_outgoing(&tx, 0, Some(out));
     wait_until(
         "the mixer's target to reach two packets",
         Duration::from_secs(8),
@@ -1212,12 +1896,18 @@ fn a_probe_cannot_start_while_another_runs_and_limits_are_enforced() {
     let rig = Rig::new("probe-busy");
     let control = rig.control.clone();
     let first = std::thread::spawn(move || {
-        control.probe(ProbeRequest {
-            peer: None,
-            pings: 0,
-            click_loop: true,
-            clicks: 6,
-        })
+        loop {
+            let result = control.probe(ProbeRequest {
+                peer: None,
+                pings: 0,
+                click_loop: true,
+                clicks: 6,
+            });
+            // ? The polling below is itself a short probe and can get in first: then try again.
+            if !matches!(result, Err(ControlError::Busy(_))) {
+                break result;
+            }
+        }
     });
     wait_until("the first probe to start", Duration::from_secs(2), || {
         matches!(
@@ -1286,6 +1976,105 @@ fn the_rtt_probe_pings_another_router() {
     assert!(nobody.notes.iter().any(|n| n.contains("did not answer")));
 }
 // !SECTION: Probe
+
+// SECTION: Meters and analyzer
+#[test]
+fn the_spectrum_of_a_sine_peaks_in_its_bin() {
+    let rig = Rig::new("spectrum");
+    rig.wire_sine_to_speakers(); // 1 kHz at half scale
+    let loudest = |source: AnalyzerSource| {
+        let s = rig.control.spectrum(source).unwrap();
+        assert_eq!((s.source, s.bins_db.len()), (source, 96));
+        s.bins_db
+            .iter()
+            .copied()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap()
+    };
+    let want = bin_of_hz(1000.0);
+    for source in [
+        AnalyzerSource::Strip(StripId(0)),
+        AnalyzerSource::Bus(BusId(0)),
+    ] {
+        wait_until("the sine in its bin", Duration::from_secs(5), || {
+            let (bin, db) = loudest(source);
+            bin == want && (-9.0..-4.0).contains(&db)
+        });
+    }
+    // A channel with nothing on it is silent, not a leftover of the last one.
+    wait_until("silence on an idle bus", Duration::from_secs(5), || {
+        loudest(AnalyzerSource::Bus(BusId(5))).1 < -100.0
+    });
+
+    // The live band gains are the analyzed channel's.
+    let mut eq = default_eq();
+    eq[1].enabled = true;
+    eq[1].gain_db = 6.0;
+    // ? A new bus has its equaliser off, which would show flat bands.
+    rig.cmd(Command::BusEqOn { bus: 0, on: true });
+    rig.cmd(Command::BusEq {
+        bus: 0,
+        eq,
+        tone: audio_types::default_tone(),
+    });
+    wait_until("the band gain", Duration::from_secs(5), || {
+        let s = rig.control.spectrum(AnalyzerSource::Bus(BusId(0))).unwrap();
+        (s.band_gain_db[1] - 6.0).abs() < 0.1 && s.band_gain_db[0] == 0.0
+    });
+
+    // Left alone for more than a second the analyzer stops, and asking again starts it anew.
+    std::thread::sleep(Duration::from_millis(1300));
+    let first = rig.control.spectrum(AnalyzerSource::Bus(BusId(0))).unwrap();
+    // Had it kept running, this would read the full -6 dB; a restarted buffer is still filling.
+    assert!(
+        first.bins_db[want] < -9.0,
+        "after a pause the buffer starts over: {}",
+        first.bins_db[want]
+    );
+    wait_until("the sine again", Duration::from_secs(5), || {
+        loudest(AnalyzerSource::Bus(BusId(0))).0 == want
+    });
+
+    for bad in [
+        AnalyzerSource::Strip(StripId(16)),
+        AnalyzerSource::Bus(BusId(16)),
+    ] {
+        assert!(matches!(
+            rig.control.spectrum(bad),
+            Err(ControlError::Invalid(_))
+        ));
+    }
+    let off = rig.control.spectrum(AnalyzerSource::Off).unwrap();
+    assert!(off.bins_db.iter().all(|&db| db <= -120.0));
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(rig.rejected(), 0);
+}
+
+#[test]
+fn reading_the_meters_clears_the_clip_flag() {
+    let rig = Rig::new("clip");
+    rig.wire_sine_to_speakers(); // half scale: +12 dB takes it well past full scale
+    rig.cmd(Command::StripGain {
+        strip: 0,
+        gain_db: 12.0,
+    });
+    wait_until("a clip", Duration::from_secs(5), || {
+        rig.control.meters().unwrap().buses[0].clipping
+    });
+    // It latches until somebody reads it, also after the audio is gone.
+    std::thread::sleep(Duration::from_millis(50));
+    rig.cmd(Command::StripSource {
+        strip: 0,
+        source: SourceEndpoint::Unassigned,
+        channels: 2,
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(rig.control.meters().unwrap().buses[0].clipping);
+    let after = rig.control.meters().unwrap();
+    assert!(!after.buses[0].clipping && !after.strips[0].clipping);
+}
+// !SECTION: Meters and analyzer
 
 // SECTION: Over IPC
 #[test]

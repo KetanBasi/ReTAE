@@ -6,9 +6,10 @@
 
 use crate::control::{ControlApi, ControlResult};
 use crate::types::{
-    Command, ControlError, MeterSnapshot, PROTOCOL_VERSION, ProbeReport, ProbeRequest,
+    Command, ControlError, MeterSnapshot, PROTOCOL_VERSION, ProbeReport, ProbeRequest, Spectrum,
     StateSnapshot,
 };
+use audio_types::AnalyzerSource;
 use interprocess::local_socket::{
     GenericNamespaced, Listener, ListenerOptions, Stream, ToNsName, prelude::*,
 };
@@ -26,12 +27,15 @@ pub const MAX_FRAME_BYTES: usize = 1 << 20;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Request {
     Hello { protocol: u32 },
-    Command(Command),
+    // ? Boxed because a `Command` with a whole EQ in it is far bigger than the other requests.
+    // ? postcard writes a `Box<T>` exactly like a `T`.
+    Command(Box<Command>),
     Snapshot,
     Meters,
     Devices,
     Apps,
     Probe(ProbeRequest),
+    Spectrum(AnalyzerSource),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -44,6 +48,7 @@ pub enum Response {
     Apps(Vec<AppInfo>),
     Probe(Box<ProbeReport>),
     Error(ControlError),
+    Spectrum(Box<Spectrum>),
 }
 // !SECTION: Messages
 
@@ -228,12 +233,15 @@ fn handle(control: &dyn ControlApi, request: Request) -> Response {
         Request::Hello { protocol } => Response::Error(ControlError::Protocol(format!(
             "the client speaks protocol {protocol}, the daemon {PROTOCOL_VERSION}"
         ))),
-        Request::Command(c) => wrap(control.command(c), |()| Response::Done),
+        Request::Command(c) => wrap(control.command(*c), |()| Response::Done),
         Request::Snapshot => wrap(control.snapshot(), |s| Response::Snapshot(Box::new(s))),
         Request::Meters => wrap(control.meters(), |m| Response::Meters(Box::new(m))),
         Request::Devices => wrap(control.devices(), Response::Devices),
         Request::Apps => wrap(control.apps(), Response::Apps),
         Request::Probe(p) => wrap(control.probe(p), |r| Response::Probe(Box::new(r))),
+        Request::Spectrum(source) => wrap(control.spectrum(source), |s| {
+            Response::Spectrum(Box::new(s))
+        }),
     }
 }
 // !SECTION: Server
@@ -294,7 +302,7 @@ fn unexpected(r: &Response) -> ControlError {
 
 impl ControlApi for RemoteControl {
     fn command(&self, cmd: Command) -> ControlResult<()> {
-        match self.call(&Request::Command(cmd))? {
+        match self.call(&Request::Command(Box::new(cmd)))? {
             Response::Done => Ok(()),
             other => Err(unexpected(&other)),
         }
@@ -310,6 +318,13 @@ impl ControlApi for RemoteControl {
     fn meters(&self) -> ControlResult<MeterSnapshot> {
         match self.call(&Request::Meters)? {
             Response::Meters(m) => Ok(*m),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    fn spectrum(&self, source: AnalyzerSource) -> ControlResult<Spectrum> {
+        match self.call(&Request::Spectrum(source))? {
+            Response::Spectrum(s) => Ok(*s),
             other => Err(unexpected(&other)),
         }
     }
@@ -340,12 +355,15 @@ impl ControlApi for RemoteControl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{EngineStatus, LinkState};
+    use crate::types::{EngineStatus, IncomingStream, OutgoingStream};
+    use audio_types::{BusId, EQ_BANDS, LanRxConfig, LanTxConfig};
     use std::sync::atomic::AtomicU32;
 
     /// A control that just remembers what it was told.
+    #[derive(Default)]
     struct Fake {
         gain_commands: AtomicU32,
+        table_commands: Mutex<Vec<Command>>,
     }
 
     impl ControlApi for Fake {
@@ -355,8 +373,19 @@ mod tests {
                     self.gain_commands.fetch_add(1, Relaxed);
                     Ok(())
                 }
+                Command::SetIncoming { .. } | Command::SetOutgoing { .. } => {
+                    self.table_commands.lock().unwrap().push(cmd);
+                    Ok(())
+                }
                 _ => Err(ControlError::Invalid("only gains in this fake".into())),
             }
+        }
+        fn spectrum(&self, source: AnalyzerSource) -> ControlResult<Spectrum> {
+            Ok(Spectrum {
+                source,
+                bins_db: (0..96_u8).map(|i| -f32::from(i)).collect(),
+                band_gain_db: core::array::from_fn(|i| i as f32),
+            })
         }
         fn snapshot(&self) -> ControlResult<StateSnapshot> {
             Err(ControlError::Invalid("no snapshot".into()))
@@ -416,9 +445,7 @@ mod tests {
     #[test]
     fn a_client_talks_to_a_server_and_errors_cross_the_wire() {
         let name = unique("rpc");
-        let fake = Arc::new(Fake {
-            gain_commands: AtomicU32::new(0),
-        });
+        let fake = Arc::new(Fake::default());
         let as_dyn: Arc<dyn ControlApi> = fake.clone();
         let server = IpcServer::start(&name, Arc::downgrade(&as_dyn)).unwrap();
 
@@ -445,16 +472,64 @@ mod tests {
         let second = RemoteControl::connect(&name).unwrap();
         assert!(second.devices().unwrap().is_empty());
         drop(server);
-        // Not a LinkState use, but keeps the type in the public surface honest.
-        let _ = LinkState::Idle;
+    }
+
+    #[test]
+    fn the_stream_table_commands_and_the_spectrum_cross_the_wire() {
+        let name = unique("tables");
+        let fake = Arc::new(Fake::default());
+        let as_dyn: Arc<dyn ControlApi> = fake.clone();
+        let server = IpcServer::start(&name, Arc::downgrade(&as_dyn)).unwrap();
+        let client = RemoteControl::connect(&name).unwrap();
+
+        let sent = [
+            Command::SetIncoming {
+                index: 2,
+                stream: Some(IncomingStream {
+                    enabled: true,
+                    config: LanRxConfig {
+                        source_ipv4: [192, 168, 1, 4],
+                        ..LanRxConfig::default()
+                    },
+                    strip: 1,
+                    channels: 2,
+                }),
+            },
+            Command::SetOutgoing {
+                index: 3,
+                stream: Some(OutgoingStream {
+                    enabled: true,
+                    bus: 4,
+                    config: LanTxConfig::default(),
+                }),
+            },
+            Command::SetIncoming {
+                index: 2,
+                stream: None,
+            },
+            Command::SetOutgoing {
+                index: 3,
+                stream: None,
+            },
+        ];
+        for cmd in &sent {
+            client.command(cmd.clone()).unwrap();
+        }
+        assert_eq!(*fake.table_commands.lock().unwrap(), sent);
+
+        let source = AnalyzerSource::Bus(BusId(3));
+        let s = client.spectrum(source).unwrap();
+        assert_eq!(s.source, source);
+        assert_eq!(s.bins_db.len(), 96);
+        assert_eq!(s.bins_db[95], -95.0);
+        assert_eq!(s.band_gain_db[EQ_BANDS - 1], (EQ_BANDS - 1) as f32);
+        drop(server);
     }
 
     #[test]
     fn only_one_server_per_name() {
         let name = unique("single");
-        let fake: Arc<dyn ControlApi> = Arc::new(Fake {
-            gain_commands: AtomicU32::new(0),
-        });
+        let fake: Arc<dyn ControlApi> = Arc::new(Fake::default());
         let first = IpcServer::start(&name, Arc::downgrade(&fake)).unwrap();
         match IpcServer::start(&name, Arc::downgrade(&fake)) {
             Err(IpcError::AlreadyRunning) => {}
@@ -477,9 +552,7 @@ mod tests {
     #[test]
     fn a_dropped_control_ends_the_conversation() {
         let name = unique("weak");
-        let fake: Arc<dyn ControlApi> = Arc::new(Fake {
-            gain_commands: AtomicU32::new(0),
-        });
+        let fake: Arc<dyn ControlApi> = Arc::new(Fake::default());
         let server = IpcServer::start(&name, Arc::downgrade(&fake)).unwrap();
         let client = RemoteControl::connect(&name).unwrap();
         assert!(client.devices().is_ok());

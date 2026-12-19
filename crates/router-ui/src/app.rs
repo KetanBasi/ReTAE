@@ -4,7 +4,9 @@ use crate::governor::{Rate, Repaint, RepaintGovernor, WindowState};
 use crate::link::{self, Link, Session, Wake};
 use crate::model::{Conn, Model};
 use crate::view::{Ctx, NARROW_BELOW, Out, ViewState};
-use crate::{daemon, inspector, matrix, patchbay, simple, strips, toolbar};
+use crate::{
+    daemon, eq_view, inspector, matrix, network, patchbay, simple, strips, theme, toolbar,
+};
 use app_core::ui_state::{GraphicsSettings, LayoutMode, UiMode};
 use egui::{Color32, RichText};
 use std::sync::Arc;
@@ -29,6 +31,7 @@ pub struct RouterApp {
 impl RouterApp {
     /// A real app: IPC to `routerd` on a worker thread.
     pub fn new(ctx: &egui::Context, instance: Option<String>) -> Self {
+        theme::apply(ctx);
         let wake: Wake = {
             let ctx = ctx.clone();
             // ? A command's result is drawn at once; a short delay, not an immediate repaint, lets
@@ -59,6 +62,8 @@ impl RouterApp {
 
     /// Draw one frame. `eframe::App::update` calls this; the tests call it directly.
     pub fn run_frame(&mut self, ctx: &egui::Context) {
+        // Before anything is drawn: controls ask whether they were double-clicked.
+        crate::controls::note_clicks(ctx);
         let now = self.now_s();
         self.model.pump(now);
 
@@ -102,7 +107,7 @@ impl RouterApp {
                         Color32::from_rgb(235, 110, 90),
                     ),
                 };
-                ui.label(RichText::new(format!("⏺ {text}")).color(color).small());
+                ui.label(RichText::new(format!("Daemon {text}")).color(color).small());
                 if let Some(n) = &model.notice {
                     ui.label(RichText::new(&n.text).small());
                 }
@@ -116,6 +121,20 @@ impl RouterApp {
                             .small()
                             .weak(),
                     );
+                    // ? What the engine reports, to the left of the frame rate. The layout runs
+                    // ? right to left, so the facts go in backwards; a vertical divider between
+                    // ? them, not a character, tells them apart.
+                    let backend = model.snapshot.as_ref().map(|s| s.backend.as_str());
+                    let facts = toolbar::engine_facts(backend, model.meters.as_ref());
+                    for (text, level) in facts.iter().rev() {
+                        ui.separator();
+                        let color = match level {
+                            0 => ui.visuals().weak_text_color(),
+                            1 => Color32::from_rgb(235, 190, 50),
+                            _ => Color32::from_rgb(235, 110, 90),
+                        };
+                        ui.label(RichText::new(text).color(color).small());
+                    }
                 });
             });
         });
@@ -148,7 +167,9 @@ impl RouterApp {
         }
 
         if let Some(snap) = &model.snapshot {
-            if !view.sized {
+            if view.sized {
+                view.reveal(snap);
+            } else {
                 view.size_to(snap);
             }
             let mut cx = Ctx {
@@ -158,15 +179,13 @@ impl RouterApp {
                 apps: &model.apps,
                 strip_hold: &model.strip_hold,
                 bus_hold: &model.bus_hold,
+                spectrum: model.spectrum.as_ref(),
                 view,
                 out: &mut out,
                 narrow,
                 gfx,
             };
             // A closed inspector forgets what was typed but never applied.
-            if cx.view.drawer.is_none() {
-                cx.view.edit.loaded = None;
-            }
             egui::TopBottomPanel::top("toolbar").show(ctx, |ui| toolbar::toolbar(ui, &mut cx));
             egui::CentralPanel::default().show(ctx, |ui| match snap.ui.mode {
                 UiMode::Simple => simple::simple(ui, &mut cx),
@@ -194,6 +213,13 @@ impl RouterApp {
         if done.refresh_lists {
             self.model.refresh_lists();
         }
+        // After drawing, so that closing the equaliser in this frame already stops the polling.
+        let analyzed = (self.last_decision.0 != Rate::Paused)
+            .then_some(self.model.snapshot.as_ref())
+            .flatten()
+            .and_then(|s| eq_view::on_screen(&self.view, s.ui.mode, narrow));
+        self.model.set_spectrum_eco(!gfx.smooth_transitions);
+        self.model.poll_spectrum(analyzed, now);
         if acted {
             // ? A gesture in a frame that was drawn: show its result next frame instead of waiting
             // ? for the governor's timer (which can be 200 ms away when the meters are quiet).
@@ -212,10 +238,15 @@ fn expert(ui: &mut egui::Ui, cx: &mut Ctx<'_>) {
             return;
         }
     }
+    if let Some(t) = cx.view.eq_open {
+        eq_view::eq_view(ui, cx, t);
+        return;
+    }
     match cx.snap.ui.layout {
         LayoutMode::Matrix => matrix::matrix(ui, cx),
         LayoutMode::ConsoleStrips => strips::console(ui, cx),
         LayoutMode::PatchbayCards => patchbay::patchbay(ui, cx),
+        LayoutMode::Network => network::network(ui, cx),
     }
 }
 

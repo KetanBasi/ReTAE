@@ -1,19 +1,25 @@
-//! One mixer strip: input ring -> gate -> EQ -> compressor -> mute/solo -> sends -> fader -> sends -> meter.
+//! One mixer strip: input ring -> gate -> EQ -> compressor -> mute/solo -> depth -> sends ->
+//! fader -> sends -> meter.
 //!
-//! * "Pre-fader" sends tap the signal after DSP and mute/solo but before the fader;
-//!   "post-fader" sends tap it after the fader. Pan applies to both.
+//! * "Pre-fader" sends tap the signal after DSP, mute/solo and depth but before the fader;
+//!   "post-fader" sends tap it after the fader. Pan and depth apply to both.
 
 use crate::block::{BlockConsts, BusInfo};
 use crate::drift::ClockDomainAdapter;
 use crate::dsp::Planar;
 use crate::dsp::biquad::EqChain;
-use crate::dsp::dynamics::{CompState, GateState};
+use crate::dsp::depth::Depth;
+use crate::dsp::dynamics::{CompState, GateState, LimiterState};
+use crate::dsp::intellipan::IntelliFx;
 use crate::dsp::smooth::{Ramp, apply_gain_ramp};
+use crate::dsp::util::db_to_lin;
 use crate::meter::MeterState;
 use crate::mixmap::{SendGains, mix_into_bus, pan_gains};
 use crate::ports::{InterleaveBuf, read_interleaved};
 use crate::stats::EngineStats;
-use audio_types::{ClockDomain, LanRxAtomics, MAX_BUSES, MeterAtomics, StripDsp, store_f32};
+use audio_types::{
+    ClockDomain, Compressor, Gate, LIMIT_OFF_DB, LanRxAtomics, MAX_BUSES, MeterAtomics, store_f32,
+};
 use core::sync::atomic::Ordering;
 use rtrb::Consumer;
 
@@ -41,6 +47,8 @@ pub(crate) struct Strip {
     pub input_slot: Option<usize>,
     pub mute: bool,
     pub solo: bool,
+    /// The Mono button.
+    pub mode: crate::dsp::ModeSwitch,
     /// Fader (linear).
     pub gain: Ramp,
     /// 1.0 when the strip is audible, 0.0 when muted or another strip is soloed.
@@ -48,10 +56,17 @@ pub(crate) struct Strip {
     pub pan: f32,
     pan_l: Ramp,
     pan_r: Ramp,
-    pub dsp: StripDsp,
+    pub depth: Depth,
+    /// IntelliPan Voice and Modulation panels. Its delay lines are allocated in `new`.
+    pub fx: IntelliFx,
+    gate_params: Gate,
     gate: GateState,
     eq: EqChain,
+    comp_params: Compressor,
     comp: CompState,
+    /// Linear limiter line after the fader; `None` = limiter off.
+    limit_lin: Option<f32>,
+    limiter: LimiterState,
     pub sends: [SendState; MAX_BUSES],
     meter: MeterState,
     /// Set by `attach`: the next block starts with all ramps at their targets (no fade-in).
@@ -71,15 +86,21 @@ impl Strip {
             input_slot: None,
             mute: false,
             solo: false,
+            mode: crate::dsp::ModeSwitch::new(),
             gain: Ramp::new(1.0),
             audible: Ramp::new(1.0),
             pan: 0.0,
             pan_l: Ramp::new(1.0),
             pan_r: Ramp::new(1.0),
-            dsp: StripDsp::default(),
+            depth: Depth::new(),
+            fx: IntelliFx::new(),
+            gate_params: Gate::default(),
             gate: GateState::new(),
             eq: EqChain::new(),
+            comp_params: Compressor::default(),
             comp: CompState::new(),
+            limit_lin: None,
+            limiter: LimiterState::new(),
             sends: [SendState {
                 enabled: false,
                 pre_fader: false,
@@ -147,15 +168,28 @@ impl Strip {
         self.input_slot = None;
     }
 
-    pub fn apply_dsp(&mut self, dsp: StripDsp) {
-        self.dsp = dsp;
-        self.eq.set_bands(&dsp.eq);
-        // ? A bypassed effect forgets its state, so enabling it later starts neutral.
-        if !dsp.gate.enabled {
+    // ? A bypassed effect forgets its state, so enabling it later starts neutral.
+    pub fn set_gate(&mut self, gate: Gate) {
+        self.gate_params = gate;
+        if !gate.enabled {
             self.gate = GateState::new();
         }
-        if !dsp.comp.enabled {
+    }
+
+    pub fn set_comp(&mut self, comp: Compressor) {
+        self.comp_params = comp;
+        if !comp.enabled {
             self.comp = CompState::new();
+        }
+    }
+
+    /// Peak limiter after the fader. `LIMIT_OFF_DB` or more switches it off.
+    pub fn set_limit(&mut self, limit_db: f32) {
+        if limit_db >= LIMIT_OFF_DB {
+            self.limit_lin = None;
+            self.limiter = LimiterState::new();
+        } else {
+            self.limit_lin = Some(db_to_lin(limit_db));
         }
     }
 
@@ -191,6 +225,8 @@ impl Strip {
         };
         if self.fresh {
             self.snap_ramps();
+            self.depth.reset();
+            self.fx.reset();
             self.fresh = false;
         }
         let frames = k.frames;
@@ -214,8 +250,8 @@ impl Strip {
                 self.publish_clock(tel.lan);
             }
         }
-        if self.dsp.gate.enabled {
-            self.gate.process(&self.dsp.gate, buf, n, frames);
+        if self.gate_params.enabled {
+            self.gate.process(&self.gate_params, buf, n, frames);
         }
         true
     }
@@ -225,7 +261,7 @@ impl Strip {
         &mut self.eq
     }
 
-    /// Stage 3: compressor, mute/solo, sends, fader, sends, meter.
+    /// Stage 3: compressor, mute/solo, depth, sends, fader, sends, meter.
     /// Returns this strip's post-fader peak (linear) for the activity flag.
     pub fn comp_mix_meter(
         &mut self,
@@ -237,15 +273,21 @@ impl Strip {
     ) -> f32 {
         let frames = k.frames;
         let n = self.channels;
-        if self.dsp.comp.enabled {
-            self.comp.process(&self.dsp.comp, buf, n, frames);
+        if self.comp_params.enabled {
+            self.comp.process(&self.comp_params, buf, n, frames);
         }
 
-        // 3. mute / solo (this is the pre-fader tap)
+        // 3. mute / solo
         let (a0, a1) = self.audible.advance(k.smooth);
         for row in buf.iter_mut().take(n) {
             apply_gain_ramp(&mut row[..frames], a0, a1);
         }
+        // The Mono button: before the position pad and the effects, so they see the result.
+        self.mode.process(buf, n, frames);
+        // Distance (position pad). After this comes the pre-fader tap.
+        self.depth.process(buf, n, frames, k.smooth);
+        // Voice (tilt, echo) and Modulation (chorus) panels.
+        self.fx.process(buf, n, frames, k.smooth);
         let pan_l = self.pan_l.advance(k.smooth);
         let pan_r = self.pan_r.advance(k.smooth);
         // ? A muted strip is all zeros, so mixing it would only add zeros. Still step the send
@@ -271,6 +313,11 @@ impl Strip {
         let (g0, g1) = self.gain.advance(k.smooth);
         for row in buf.iter_mut().take(n) {
             apply_gain_ramp(&mut row[..frames], g0, g1);
+        }
+
+        // 5b. limiter: after the fader, so the fader cannot push past the line
+        if let Some(line) = self.limit_lin {
+            self.limiter.process(line, buf, n, frames);
         }
 
         // 6. post-fader sends

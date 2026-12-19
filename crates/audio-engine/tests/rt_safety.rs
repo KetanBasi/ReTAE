@@ -5,12 +5,13 @@
 mod common;
 
 use assert_no_alloc::assert_no_alloc;
-use audio_engine::{EngineHandles, create_engine, input_slot, output_slot};
+use audio_engine::{EngineHandles, create_engine, input_slot, output_slot, tap_slot};
 use audio_types::{
-    BusId, ClockDomain, Compressor, ENGINE_BLOCK_FRAMES, EngineCommand as C, EqBand, Gate,
-    PortSlot, RouteSend, StripDsp, StripId,
+    AnalyzerSource, BusId, ClockDomain, Compressor, ENGINE_BLOCK_FRAMES, EQ_BANDS,
+    EngineCommand as C, EqBand, EqKind, Gate, Intellipan, PortSlot, RouteSend, StripDsp, StripId,
+    default_eq,
 };
-use common::{BLOCK, sine};
+use common::{BLOCK, bus_eq_commands, dsp_commands, sine};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::thread;
@@ -88,8 +89,100 @@ impl Rng {
     }
 }
 
+fn random_band(r: &mut Rng) -> EqBand {
+    EqBand {
+        enabled: r.below(3) != 0,
+        kind: EqKind::ALL[r.below(6) as usize],
+        freq_hz: r.float(1.0, 30_000.0),
+        gain_db: r.float(-30.0, 30.0),
+        q: r.float(0.0, 30.0),
+        threshold_db: r.float(-90.0, 6.0),
+        // Half static, half dynamic.
+        range_db: if r.below(2) == 0 {
+            0.0
+        } else {
+            r.float(-30.0, 30.0)
+        },
+    }
+}
+
 fn random_command(r: &mut Rng) -> C {
-    match r.below(18) {
+    match r.below(30) {
+        // IntelliPan: values partly out of range (the engine clamps), often exactly zero so the
+        // bypass switches on and off while the delay lines hold sound.
+        29 => {
+            let v = |r: &mut Rng, lo: f32| {
+                if r.below(3) == 0 {
+                    0.0
+                } else {
+                    r.float(lo, 1.2)
+                }
+            };
+            C::SetStripFx {
+                strip: r.strip(),
+                fx: Intellipan {
+                    bright: v(r, -1.2),
+                    echo: v(r, -0.2),
+                    mod_rate: v(r, -0.2),
+                    mod_depth: v(r, -0.2),
+                    mod_bass: v(r, -0.2),
+                    mod_bass_hz: v(r, -0.2),
+                },
+            }
+        }
+        18 | 19 => C::SetStripEqBand {
+            strip: r.strip(),
+            band: r.below(14) as u8, // 12 and 13 are invalid on purpose
+            params: random_band(r),
+        },
+        20 => C::SetBusEqBand {
+            bus: r.bus(),
+            band: r.below(14) as u8,
+            params: random_band(r),
+        },
+        21 => C::SetStripDepth {
+            strip: r.strip(),
+            depth: r.float(-0.5, 1.5),
+        },
+        22 | 23 => C::AttachBusTap {
+            bus: r.bus(),
+            slot: PortSlot(44 + r.below(24) as u8),
+            channels: r.below(11) as u8,
+        },
+        24 => C::DetachBusTap {
+            slot: PortSlot(44 + r.below(24) as u8),
+        },
+        25 => C::SetAnalyzer {
+            source: match r.below(3) {
+                0 => AnalyzerSource::Off,
+                1 => AnalyzerSource::Strip(r.strip()),
+                _ => AnalyzerSource::Bus(r.bus()),
+            },
+        },
+        26 => C::SetStripGate {
+            strip: r.strip(),
+            gate: Gate {
+                enabled: r.below(2) == 0,
+                threshold_db: r.float(-90.0, -10.0),
+                attack_ms: r.float(0.0, 50.0),
+                release_ms: r.float(0.0, 500.0),
+            },
+        },
+        27 => C::SetStripComp {
+            strip: r.strip(),
+            comp: Compressor {
+                enabled: r.below(2) == 0,
+                threshold_db: r.float(-60.0, 0.0),
+                ratio: r.float(0.0, 30.0),
+                attack_ms: r.float(0.0, 100.0),
+                release_ms: r.float(0.0, 1000.0),
+                makeup_db: r.float(-10.0, 30.0),
+            },
+        },
+        28 => C::SetStripLimit {
+            strip: r.strip(),
+            limit_db: r.float(-60.0, 30.0),
+        },
         // Clock-domain churn: strips flip between the master clock and drift-corrected
         // external clocks (with hostile targets) while audio is flowing through the adapters.
         16 | 17 => C::SetStripClock {
@@ -118,30 +211,12 @@ fn random_command(r: &mut Rng) -> C {
             strip: r.strip(),
             solo: r.below(6) == 0,
         },
-        4 | 5 => C::SetStripDsp {
-            strip: r.strip(),
-            dsp: StripDsp {
-                gate: Gate {
-                    enabled: r.below(2) == 0,
-                    threshold_db: r.float(-90.0, -10.0),
-                    attack_ms: r.float(0.0, 50.0),
-                    release_ms: r.float(0.0, 500.0),
-                },
-                eq: core::array::from_fn(|_| EqBand {
-                    enabled: r.below(3) != 0,
-                    freq_hz: r.float(1.0, 30_000.0),
-                    gain_db: r.float(-30.0, 30.0),
-                    q: r.float(0.0, 30.0),
-                }),
-                comp: Compressor {
-                    enabled: r.below(2) == 0,
-                    threshold_db: r.float(-60.0, 0.0),
-                    ratio: r.float(0.0, 30.0),
-                    attack_ms: r.float(0.0, 100.0),
-                    release_ms: r.float(0.0, 1000.0),
-                    makeup_db: r.float(-10.0, 30.0),
-                },
-            },
+        // A few slots of one strip get changed again and again, so they glide, fade and
+        // swap kinds while audio runs through them.
+        4 | 5 => C::SetStripEqBand {
+            strip: StripId(r.below(4) as u8),
+            band: r.below(3) as u8,
+            params: random_band(r),
         },
         6 | 7 => C::SetRouteSend {
             strip: r.strip(),
@@ -160,14 +235,10 @@ fn random_command(r: &mut Rng) -> C {
             bus: r.bus(),
             mute: r.below(5) == 0,
         },
-        10 => C::SetBusEq {
-            bus: r.bus(),
-            eq: core::array::from_fn(|_| EqBand {
-                enabled: r.below(2) == 0,
-                freq_hz: r.float(10.0, 24_000.0),
-                gain_db: r.float(-30.0, 30.0),
-                q: r.float(0.0, 30.0),
-            }),
+        10 => C::SetBusEqBand {
+            bus: BusId(r.below(2) as u8),
+            band: r.below(12) as u8,
+            params: random_band(r),
         },
         11 => C::SetBusRecord {
             bus: r.bus(),
@@ -176,13 +247,13 @@ fn random_command(r: &mut Rng) -> C {
         // Attach/detach churn, with valid and invalid slots and channel counts.
         12 => C::AttachStripInput {
             strip: r.strip(),
-            slot: PortSlot(r.below(52) as u8),
+            slot: PortSlot(r.below(68) as u8),
             channels: r.below(11) as u8,
         },
         13 => C::DetachStripInput { strip: r.strip() },
         14 => C::AttachBusOutput {
             bus: r.bus(),
-            slot: PortSlot(r.below(52) as u8),
+            slot: PortSlot(r.below(68) as u8),
             channels: r.below(11) as u8,
         },
         _ => C::DetachBusOutput { bus: r.bus() },
@@ -198,7 +269,13 @@ fn reset_commands(n_strips: u8, n_buses: u8) -> Vec<C> {
     for i in 0..16u8 {
         v.push(C::DetachStripInput { strip: StripId(i) });
         v.push(C::DetachBusOutput { bus: BusId(i) });
+        v.push(C::DetachBusTap {
+            slot: tap_slot(usize::from(i)),
+        });
     }
+    v.push(C::SetAnalyzer {
+        source: AnalyzerSource::Off,
+    });
     for i in 0..16u8 {
         let s = StripId(i);
         let b = BusId(i);
@@ -219,9 +296,14 @@ fn reset_commands(n_strips: u8, n_buses: u8) -> Vec<C> {
             strip: s,
             clock: ClockDomain::Master,
         });
-        v.push(C::SetStripDsp {
+        v.extend(dsp_commands(i, &StripDsp::default()));
+        v.push(C::SetStripDepth {
             strip: s,
-            dsp: StripDsp::default(),
+            depth: 0.0,
+        });
+        v.push(C::SetStripFx {
+            strip: s,
+            fx: Intellipan::NEUTRAL,
         });
         for j in 0..16u8 {
             v.push(C::SetRouteSend {
@@ -242,10 +324,7 @@ fn reset_commands(n_strips: u8, n_buses: u8) -> Vec<C> {
             bus: b,
             mute: false,
         });
-        v.push(C::SetBusEq {
-            bus: b,
-            eq: [EqBand::default(); 3],
-        });
+        v.extend(bus_eq_commands(i, &default_eq()));
         v.push(C::SetBusRecord {
             bus: b,
             enabled: false,
@@ -284,6 +363,11 @@ fn ten_thousand_blocks_under_a_command_flood_never_allocate() {
     let mut ins: Vec<_> = (0..4).map(|_| ports.acquire_input().unwrap()).collect();
     let mut outs: Vec<_> = (0..2).map(|_| ports.acquire_output().unwrap()).collect();
     let mut rec = ports.acquire_recorder(BusId(0)).unwrap();
+    // The flood attaches, moves and detaches taps and the analyzer at random: drain them all.
+    let mut taps: Vec<_> = (0..16).map(|_| ports.acquire_tap().unwrap()).collect();
+    let mut analyzer = ports.acquire_analyzer().unwrap();
+    let mut analyzed = 0_u64;
+    let mut tapped = 0_u64;
     let mut commands = commands;
     for (i, p) in ins.iter().enumerate() {
         commands
@@ -357,6 +441,14 @@ fn ten_thousand_blocks_under_a_command_flood_never_allocate() {
         }
         let n = rec.pop(&mut sink);
         non_finite += sink[..n].iter().filter(|v| !v.is_finite()).count() as u64;
+        for tap in taps.iter_mut() {
+            let n = tap.pop(&mut sink);
+            tapped += n as u64;
+            non_finite += sink[..n].iter().filter(|v| !v.is_finite()).count() as u64;
+        }
+        let n = analyzer.pop(&mut sink);
+        analyzed += n as u64;
+        non_finite += sink[..n].iter().filter(|v| !v.is_finite()).count() as u64;
     }
     stop.store(true, Relaxed);
     let mut commands = flooder.join().expect("flooder thread");
@@ -370,6 +462,9 @@ fn ten_thousand_blocks_under_a_command_flood_never_allocate() {
         "garbage commands should have been rejected: {rejected}"
     );
     assert_eq!(non_finite, 0, "NaN/inf reached a ring");
+    // The new paths really ran inside the allocation guard.
+    assert!(tapped > 0, "no tap was ever written");
+    assert!(analyzed > 0, "the analyzer was never written");
 
     // ---- The engine must still work normally after all that abuse. ----
     for c in reset_commands(4, 2) {
@@ -377,8 +472,8 @@ fn ten_thousand_blocks_under_a_command_flood_never_allocate() {
             engine.process_block(BLOCK); // queue full: let the engine drain some
         }
     }
-    for _ in 0..4 {
-        engine.process_block(BLOCK); // 4 x 256 = 1024 commands per drain cycle
+    for _ in 0..8 {
+        engine.process_block(BLOCK); // 8 x 256 = a full queue of 2048
     }
     // Clear what's left in the output rings, then feed DC and check the exact mix.
     for p in outs.iter_mut() {
@@ -402,6 +497,19 @@ fn ten_thousand_blocks_under_a_command_flood_never_allocate() {
     assert!(telemetry.rt_load_permille.load(Relaxed) < u32::MAX);
 }
 
+/// The most violent band there is: +24 dB at Q 18, dynamic when `range_db` is non-zero.
+fn hot_band(freq_hz: f32, range_db: f32) -> EqBand {
+    EqBand {
+        enabled: true,
+        kind: EqKind::Bell,
+        freq_hz,
+        gain_db: 24.0,
+        q: 18.0,
+        threshold_db: -80.0,
+        range_db,
+    }
+}
+
 #[test]
 fn hostile_audio_at_maximum_gain_cannot_poison_the_engine() {
     let (mut engine, h) = create_engine();
@@ -421,12 +529,7 @@ fn hostile_audio_at_maximum_gain_cannot_poison_the_engine() {
             attack_ms: 0.1,
             release_ms: 1.0,
         },
-        eq: [EqBand {
-            enabled: true,
-            freq_hz: 100.0,
-            gain_db: 24.0,
-            q: 18.0,
-        }; 3],
+        eq: [hot_band(100.0, 0.0); EQ_BANDS],
         comp: Compressor {
             enabled: true,
             threshold_db: 0.0,
@@ -435,6 +538,9 @@ fn hostile_audio_at_maximum_gain_cannot_poison_the_engine() {
             release_ms: 5.0,
             makeup_db: 24.0,
         },
+        // Worst case: the limiter is on and has to act on every block.
+        limit_db: -20.0,
+        ..StripDsp::default()
     };
     for (i, p) in ins.iter().enumerate() {
         let s = StripId(i as u8);
@@ -451,12 +557,34 @@ fn hostile_audio_at_maximum_gain_cannot_poison_the_engine() {
                 gain_db: 24.0,
             })
             .unwrap();
+        // Strip 1 also gets dynamic bands and the full depth filter.
+        let mut dsp = max_dsp;
+        if i == 1 {
+            dsp.eq = [hot_band(100.0, 24.0); EQ_BANDS];
+            commands
+                .push(C::SetStripDepth {
+                    strip: s,
+                    depth: 1.0,
+                })
+                .unwrap();
+        }
+        // Every IntelliPan effect at its strongest, on both strips, under hostile audio.
         commands
-            .push(C::SetStripDsp {
+            .push(C::SetStripFx {
                 strip: s,
-                dsp: max_dsp,
+                fx: Intellipan {
+                    bright: 1.0,
+                    echo: 1.0,
+                    mod_rate: 1.0,
+                    mod_depth: 1.0,
+                    mod_bass: 4.0,
+                    mod_bass_hz: 4000.0,
+                },
             })
             .unwrap();
+        for c in dsp_commands(i as u8, &dsp) {
+            commands.push(c).unwrap();
+        }
         commands
             .push(C::SetRouteSend {
                 strip: s,
@@ -482,17 +610,9 @@ fn hostile_audio_at_maximum_gain_cannot_poison_the_engine() {
             gain_db: 24.0,
         })
         .unwrap();
-    commands
-        .push(C::SetBusEq {
-            bus: BusId(0),
-            eq: [EqBand {
-                enabled: true,
-                freq_hz: 80.0,
-                gain_db: 24.0,
-                q: 18.0,
-            }; 3],
-        })
-        .unwrap();
+    for c in bus_eq_commands(0, &[hot_band(80.0, 24.0); EQ_BANDS]) {
+        commands.push(c).unwrap();
+    }
     engine.process_block(BLOCK);
 
     // Hostile input: the worst finite values, NaN and infinity, in a rotating pattern.
@@ -537,10 +657,19 @@ fn hostile_audio_at_maximum_gain_cannot_poison_the_engine() {
                 gain_db: 0.0,
             })
             .unwrap();
+        for c in dsp_commands(i, &StripDsp::default()) {
+            commands.push(c).unwrap();
+        }
         commands
-            .push(C::SetStripDsp {
+            .push(C::SetStripDepth {
                 strip: s,
-                dsp: StripDsp::default(),
+                depth: 0.0,
+            })
+            .unwrap();
+        commands
+            .push(C::SetStripFx {
+                strip: s,
+                fx: Intellipan::NEUTRAL,
             })
             .unwrap();
         commands
@@ -561,15 +690,14 @@ fn hostile_audio_at_maximum_gain_cannot_poison_the_engine() {
             gain_db: 0.0,
         })
         .unwrap();
-    commands
-        .push(C::SetBusEq {
-            bus: BusId(0),
-            eq: [EqBand::default(); 3],
-        })
-        .unwrap();
+    for c in bus_eq_commands(0, &default_eq()) {
+        commands.push(c).unwrap();
+    }
     let dc = vec![0.25_f32; BLOCK * 2];
     let mut last = 0.0;
-    for _ in 0..common::SETTLE * 2 {
+    // ? Twelve +24 dB, Q 18 filters full of +60 dBFS audio ring for a long time while they fade
+    // ? out (a band only leaves the chain once it is inaudible), so give them a few seconds.
+    for _ in 0..2_000 {
         for p in ins.iter_mut() {
             p.push(&dc);
         }
@@ -577,8 +705,13 @@ fn hostile_audio_at_maximum_gain_cannot_poison_the_engine() {
         let n = out.pop(&mut sink);
         last = sink[n - 1];
     }
+    // ? The bound is -70 dBFS, not 1e-5. A faded-out, low-frequency, high-Q band stays in the chain
+    // ? while its state is above `RING_FLOOR` (1e-4), and with pure DC in (this test) f32 rounding
+    // ? in its pass-through coefficients feeds the old resonator a constant that its DC gain
+    // ? (about 9000 at 80 Hz) turns into an offset of about 7e-5, just under the floor (NOTES
+    // ? U22). Real audio has no DC to speak of. A poisoned engine is off by far more than this.
     assert!(
-        (last - 0.5).abs() < 1.0e-5,
+        (last - 0.5).abs() < 3.0e-4,
         "engine stayed poisoned: {last}"
     );
 }

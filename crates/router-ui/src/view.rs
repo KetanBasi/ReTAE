@@ -7,19 +7,17 @@
 use app_core::types::{
     Command, LanRxLevels, MeterLevels, MeterSnapshot, StateSnapshot, StripState,
 };
-use app_core::ui_state::{GraphicsSettings, UiLayout};
-use audio_types::{
-    FixedStr, LanRxConfig, LanTxConfig, MAX_BUSES, MAX_STRIPS, NetworkBufferPreset, SinkEndpoint,
-    SourceEndpoint,
-};
+use app_core::ui_state::{GraphicsSettings, LayoutMode, UiLayout};
+use audio_types::{MAX_BUSES, MAX_STRIPS, NetworkBufferPreset, SinkEndpoint, SourceEndpoint};
 use platform_io::{AppInfo, DeviceInfo};
 
-use crate::model::PeakHold;
+use crate::eq_view::EqUi;
+use crate::model::{PeakHold, SpectrumView};
 
-/// Strip column width, PLAN.md §9.2.
-pub const STRIP_W: f32 = 125.0;
-/// Collapsed pillar width.
-pub const PILLAR_W: f32 = 28.0;
+/// Strip column width.
+pub const STRIP_W: f32 = 150.0;
+/// Collapsed pillar width: wide enough for the words "Mute" and "Solo".
+pub const PILLAR_W: f32 = 42.0;
 /// Below this window width the narrow layout applies (§9.7).
 pub const NARROW_BELOW: f32 = 600.0;
 
@@ -29,51 +27,27 @@ pub enum Target {
     Bus(u8),
 }
 
-/// What the inspector's text boxes were filled from. The name and the endpoint are compared
-/// apart, so that a change to one leaves unapplied typing in the other alone.
-#[derive(Clone, Copy, Debug)]
-pub struct Loaded {
-    pub target: Target,
-    pub label: FixedStr<24>,
-    /// Set for a strip.
-    pub source: Option<SourceEndpoint>,
-    /// Set for a bus, with the channel count of a LAN output zeroed: picking channels must not
-    /// reset the boxes.
-    pub sink: Option<SinkEndpoint>,
-}
-
-/// Text buffers of the open inspector. Reloaded when it is opened, when the inspected strip or
-/// bus changes, and when that one is reconfigured elsewhere (Simple tab, profile, our Apply).
-#[derive(Clone, Debug, Default)]
-pub struct EditBuffers {
-    pub loaded: Option<Loaded>,
-    pub label: String,
-    /// Receive side of a LAN strip, and the text boxes that feed it.
-    pub rx: LanRxConfig,
-    pub rx_name: String,
-    pub rx_ip: String,
-    /// Send side of a LAN bus.
-    pub tx: LanTxConfig,
-    pub tx_name: String,
-    pub tx_ip: String,
-    pub tx_port: String,
-}
-
 /// UI-only state that is not worth keeping in the daemon: which drawer is open, how many
 /// strips are shown. (Collapsed/expanded and the layout *are* kept there, in `UiLayout`.)
 #[derive(Clone, Debug)]
 pub struct ViewState {
     pub strips_shown: usize,
     pub buses_shown: usize,
+    /// A column that was just added by "+": the console scrolls to it once it is drawn.
+    pub scroll_to: Option<Target>,
     /// Set once the first snapshot sized the two counts above.
     pub sized: bool,
     /// Narrow layout: a strip is a pillar unless it is in this list (§9.7).
     pub narrow_open_strip: [bool; MAX_STRIPS],
     pub narrow_open_bus: [bool; MAX_BUSES],
-    /// (strip, bus) whose send gain knob is open.
-    pub send_open: Option<(u8, u8)>,
     pub drawer: Option<Target>,
-    pub edit: EditBuffers,
+    /// The full EQ view is open on this strip or bus; it replaces the layout until closed.
+    pub eq_open: Option<Target>,
+    /// Which band is selected in it.
+    pub eq: EqUi,
+    /// The Network view's tables show all their rows, not only the first ones.
+    pub net_all_in: bool,
+    pub net_all_out: bool,
     pub simple: SimpleState,
     /// Text box of the profile menu.
     pub profile_name: String,
@@ -111,12 +85,15 @@ impl Default for ViewState {
         Self {
             strips_shown: 4,
             buses_shown: 3,
+            scroll_to: None,
             sized: false,
             narrow_open_strip: [false; MAX_STRIPS],
             narrow_open_bus: [false; MAX_BUSES],
-            send_open: None,
             drawer: None,
-            edit: EditBuffers::default(),
+            eq_open: None,
+            eq: EqUi::default(),
+            net_all_in: false,
+            net_all_out: false,
             simple: SimpleState::default(),
             profile_name: String::new(),
             patch: crate::patchbay::PatchState::default(),
@@ -127,18 +104,48 @@ impl Default for ViewState {
 impl ViewState {
     /// Show every strip and bus that is doing something, plus a few spare.
     pub fn size_to(&mut self, snap: &StateSnapshot) {
-        let last_strip = snap
-            .strips
-            .iter()
-            .rposition(|s| s.config.source != SourceEndpoint::Unassigned);
-        let last_bus = snap
-            .buses
-            .iter()
-            .rposition(|b| b.config.sink != SinkEndpoint::Unassigned);
-        self.strips_shown = last_strip.map_or(4, |i| (i + 1).max(4)).min(MAX_STRIPS);
-        self.buses_shown = last_bus.map_or(3, |i| (i + 1).max(3)).min(MAX_BUSES);
+        let (strips, buses) = in_use(snap);
+        self.strips_shown = strips.clamp(4, MAX_STRIPS);
+        self.buses_shown = buses.clamp(3, MAX_BUSES);
         self.sized = true;
     }
+
+    /// Never hide something that started working after the window opened (a stream row pointed at
+    /// strip 7 in the Network view must be visible on the console). Only grows.
+    pub fn reveal(&mut self, snap: &StateSnapshot) {
+        let (strips, buses) = in_use(snap);
+        self.strips_shown = self.strips_shown.max(strips.min(MAX_STRIPS));
+        self.buses_shown = self.buses_shown.max(buses.min(MAX_BUSES));
+    }
+}
+
+/// How many strips and buses must be shown so that nothing in use is off the screen: one past the
+/// last strip with a source or an incoming stream row, and the last bus with an output or an
+/// outgoing stream row.
+fn in_use(snap: &StateSnapshot) -> (usize, usize) {
+    let strips = snap
+        .strips
+        .iter()
+        .rposition(|s| s.config.source != SourceEndpoint::Unassigned || s.network_in.is_some())
+        .map_or(0, |i| i + 1);
+    let strips = snap
+        .incoming
+        .iter()
+        .filter_map(|r| r.stream)
+        .map(|s| usize::from(s.strip) + 1)
+        .fold(strips, usize::max);
+    let buses = snap
+        .buses
+        .iter()
+        .rposition(|b| b.config.sink != SinkEndpoint::Unassigned)
+        .map_or(0, |i| i + 1);
+    let buses = snap
+        .outgoing
+        .iter()
+        .filter_map(|r| r.stream)
+        .map(|s| usize::from(s.bus) + 1)
+        .fold(buses, usize::max);
+    (strips, buses)
 }
 
 /// What the frame wants to happen.
@@ -194,6 +201,8 @@ pub struct Ctx<'a> {
     pub apps: &'a [AppInfo],
     pub strip_hold: &'a PeakHold,
     pub bus_hold: &'a PeakHold,
+    /// Present only while the equaliser view is on screen.
+    pub spectrum: Option<&'a SpectrumView>,
     pub view: &'a mut ViewState,
     pub out: &'a mut Out,
     pub narrow: bool,
@@ -261,21 +270,246 @@ impl Ctx<'_> {
                 .edit_layout(self.snap, |l| l.buses[i].collapsed_in_strips = on);
         }
     }
+
+    // SECTION: Adding and deleting columns
+    // ? "Deleting" a strip or bus hides it and resets it to factory settings; "+" brings the
+    // ? lowest hidden one back, or opens a new one at the end. Only a column with nothing
+    // ? attached can be hidden (`StateSnapshot::strip_deletable`), so a hidden column that gets
+    // ? something attached (a stream row pointed at it, say) shows itself again.
+    pub fn strip_hidden(&self, i: usize) -> bool {
+        self.snap.ui.strips[i].hidden && self.snap.strip_deletable(i)
+    }
+
+    pub fn bus_hidden(&self, i: usize) -> bool {
+        self.snap.ui.buses[i].hidden && self.snap.bus_deletable(i)
+    }
+
+    /// The strips on the screen, in order.
+    pub fn visible_strips(&self) -> Vec<usize> {
+        (0..self.view.strips_shown)
+            .filter(|&i| !self.strip_hidden(i))
+            .collect()
+    }
+
+    pub fn visible_buses(&self) -> Vec<usize> {
+        (0..self.view.buses_shown)
+            .filter(|&i| !self.bus_hidden(i))
+            .collect()
+    }
+
+    pub fn can_add_strip(&self) -> bool {
+        self.view.strips_shown < MAX_STRIPS || self.view.strips_shown > self.visible_strips().len()
+    }
+
+    pub fn can_add_bus(&self) -> bool {
+        self.view.buses_shown < MAX_BUSES || self.view.buses_shown > self.visible_buses().len()
+    }
+
+    /// Bring back the lowest hidden strip, or open the next one. The console scrolls to it.
+    pub fn add_strip(&mut self) {
+        let shown = self.view.strips_shown;
+        let i = (0..shown).find(|&i| self.strip_hidden(i)).or_else(|| {
+            (shown < MAX_STRIPS).then(|| {
+                self.view.strips_shown += 1;
+                shown
+            })
+        });
+        let Some(i) = i else { return };
+        if self.snap.ui.strips[i].hidden {
+            self.out
+                .edit_layout(self.snap, |l| l.strips[i].hidden = false);
+        }
+        self.view.scroll_to = Some(Target::Strip(i as u8));
+    }
+
+    pub fn add_bus(&mut self) {
+        let shown = self.view.buses_shown;
+        let i = (0..shown).find(|&i| self.bus_hidden(i)).or_else(|| {
+            (shown < MAX_BUSES).then(|| {
+                self.view.buses_shown += 1;
+                shown
+            })
+        });
+        let Some(i) = i else { return };
+        if self.snap.ui.buses[i].hidden {
+            self.out
+                .edit_layout(self.snap, |l| l.buses[i].hidden = false);
+        }
+        self.view.scroll_to = Some(Target::Bus(i as u8));
+    }
+
+    /// Reset strip `i` to a fresh one and hide it. Does nothing unless it may be deleted.
+    pub fn delete_strip(&mut self, i: usize) {
+        if !self.snap.strip_deletable(i) {
+            return;
+        }
+        self.out.send(Command::ResetStrip { strip: i as u8 });
+        self.out.edit_layout(self.snap, |l| {
+            l.strips[i] = app_core::ui_state::ChannelViewState {
+                hidden: true,
+                ..Default::default()
+            };
+        });
+        self.view.narrow_open_strip[i] = false;
+        let me = Some(Target::Strip(i as u8));
+        if self.view.drawer == me {
+            self.view.drawer = None;
+        }
+        if self.view.eq_open == me {
+            self.view.eq_open = None;
+        }
+    }
+
+    pub fn delete_bus(&mut self, i: usize) {
+        if !self.snap.bus_deletable(i) {
+            return;
+        }
+        self.out.send(Command::ResetBus { bus: i as u8 });
+        self.out.edit_layout(self.snap, |l| {
+            l.buses[i] = app_core::ui_state::ChannelViewState {
+                hidden: true,
+                ..Default::default()
+            };
+        });
+        self.view.narrow_open_bus[i] = false;
+        let me = Some(Target::Bus(i as u8));
+        if self.view.drawer == me {
+            self.view.drawer = None;
+        }
+        if self.view.eq_open == me {
+            self.view.eq_open = None;
+        }
+    }
+    // !SECTION: Adding and deleting columns
+
+    /// Is every strip and bus on the screen folded into a pillar?
+    pub fn all_folded(&self) -> bool {
+        self.visible_strips()
+            .into_iter()
+            .all(|i| self.strip_collapsed(i))
+            && self
+                .visible_buses()
+                .into_iter()
+                .all(|i| self.bus_collapsed(i))
+    }
+
+    /// Fold (or unfold) every strip and bus at once.
+    pub fn set_all_folded(&mut self, folded: bool) {
+        if self.narrow {
+            self.view.narrow_open_strip = [!folded; MAX_STRIPS];
+            self.view.narrow_open_bus = [!folded; MAX_BUSES];
+        } else {
+            self.out.edit_layout(self.snap, |l| {
+                for c in l.strips.iter_mut().chain(l.buses.iter_mut()) {
+                    c.collapsed_in_strips = folded;
+                }
+            });
+        }
+    }
+
+    pub fn toggle_drawer(&mut self, t: Target) {
+        self.view.drawer = if self.view.drawer == Some(t) {
+            None
+        } else {
+            Some(t)
+        };
+    }
+
+    /// Switch to the full EQ view of a strip or bus.
+    pub fn open_eq(&mut self, t: Target) {
+        self.view.eq_open = Some(t);
+    }
+
+    /// Switch to the Network view.
+    pub fn open_network(&mut self) {
+        self.view.eq_open = None;
+        self.view.drawer = None;
+        self.out
+            .edit_layout(self.snap, |l| l.layout = LayoutMode::Network);
+    }
 }
 
 // SECTION: Names
-/// "A1", "B2"...: A = a bus that plays to a hardware device, B = every other bus (virtual mic,
-/// LAN, not yet assigned). The number counts buses of the same letter, in order.
-// ? The letter follows what the bus is wired to, so assigning a sound card to a "B" bus turns it
-// ? into an "A" bus. VoiceMeeter fixes them by position; here a bus has no fixed role.
-pub fn bus_name(snap: &StateSnapshot, bus: usize) -> String {
-    let letter = |i: usize| match snap.buses.get(i).map(|b| b.config.sink) {
-        Some(SinkEndpoint::HardwareOutput { .. }) => 'A',
-        _ => 'B',
+/// "A1", "A2"...: every bus is an "A" bus, numbered by position, and never renamed when a device
+/// is attached or removed.
+// ? VoiceMeeter's "B" buses are its built-in virtual devices, which cannot take a device. The
+// ? letter B is kept free for the virtual devices we may add one day (TODO.md), so a bus never
+// ? changes its name behind the user's back.
+pub fn bus_name(_snap: &StateSnapshot, bus: usize) -> String {
+    format!("A{}", bus + 1)
+}
+
+/// "A2 Chat" for a list of buses; only "A2" while the bus still has its default name.
+pub fn bus_title(snap: &StateSnapshot, bus: usize) -> String {
+    let short = bus_name(snap, bus);
+    let label = snap.buses.get(bus).map_or("", |b| b.config.label.as_str());
+    if label.is_empty() || label == short || label == format!("Bus {}", bus + 1) {
+        short
+    } else {
+        format!("{short} {label}")
+    }
+}
+
+/// "3 Desk mic" for a list of strips; "Strip 3" while it still has its default name.
+pub fn strip_title(snap: &StateSnapshot, strip: usize) -> String {
+    let label = snap
+        .strips
+        .get(strip)
+        .map_or("", |s| s.config.label.as_str());
+    let plain = format!("Strip {}", strip + 1);
+    if label.is_empty() || label == plain {
+        plain
+    } else {
+        format!("{} {label}", strip + 1)
+    }
+}
+
+/// "192.168.1.20", or nothing for the unset address.
+pub fn ip_text(ip: [u8; 4]) -> String {
+    if ip == [0, 0, 0, 0] {
+        String::new()
+    } else {
+        std::net::Ipv4Addr::from(ip).to_string()
+    }
+}
+
+/// "A1 Speakers: USB Headset", for tooltips on anything that sends to a bus.
+pub fn bus_hint(snap: &StateSnapshot, devices: &[DeviceInfo], bus: usize) -> String {
+    let Some(b) = snap.buses.get(bus) else {
+        return String::new();
     };
-    let l = letter(bus);
-    let n = (0..=bus).filter(|&i| letter(i) == l).count();
-    format!("{l}{n}")
+    let mut text = bus_name(snap, bus);
+    let label = b.config.label.as_str();
+    if !label.is_empty() && label != text {
+        text = format!("{text} {label}");
+    }
+    let device = match b.config.sink {
+        SinkEndpoint::Unassigned => "no output device".to_owned(),
+        ref sink => describe_sink(sink, devices),
+    };
+    let streams = outgoing_names(snap, bus);
+    if streams.is_empty() {
+        format!("{text}: {device}")
+    } else {
+        format!("{text}: {device}, network stream {}", streams.join(", "))
+    }
+}
+
+/// The stream that feeds a strip instead of its own source, if one does.
+pub fn network_name(snap: &StateSnapshot, strip: usize) -> Option<String> {
+    let row = usize::from(snap.strips.get(strip)?.network_in?);
+    let stream = snap.incoming.get(row)?.stream?;
+    Some(stream.config.stream_name.as_str().to_owned())
+}
+
+/// Names of the enabled streams that send a bus over the network.
+pub fn outgoing_names(snap: &StateSnapshot, bus: usize) -> Vec<String> {
+    snap.outgoing
+        .iter()
+        .filter_map(|r| r.stream)
+        .filter(|s| s.enabled && usize::from(s.bus) == bus)
+        .map(|s| s.config.stream_name.as_str().to_owned())
+        .collect()
 }
 
 pub fn describe_source(src: &SourceEndpoint, devices: &[DeviceInfo]) -> String {
@@ -331,7 +565,7 @@ pub fn describe_sink(sink: &SinkEndpoint, devices: &[DeviceInfo]) -> String {
         SinkEndpoint::VirtualMic { index } => format!("Virtual mic {}", u32::from(*index) + 1),
         SinkEndpoint::LanOut(c) => {
             let ip = c.peer_ipv4;
-            format!("LAN ➡ {}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
+            format!("LAN > {}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
         }
     }
 }
@@ -344,6 +578,18 @@ pub fn preset_name(p: NetworkBufferPreset) -> String {
         NetworkBufferPreset::Slow => "Slow (48 ms)".into(),
         NetworkBufferPreset::VerySlow => "Very slow (96 ms)".into(),
         NetworkBufferPreset::Custom { target_ms } => format!("Custom ({target_ms} ms)"),
+    }
+}
+
+/// The preset without its milliseconds, for a narrow table cell.
+pub fn preset_word(p: NetworkBufferPreset) -> &'static str {
+    match p {
+        NetworkBufferPreset::Optimal => "Optimal",
+        NetworkBufferPreset::Fast => "Fast",
+        NetworkBufferPreset::Medium => "Medium",
+        NetworkBufferPreset::Slow => "Slow",
+        NetworkBufferPreset::VerySlow => "Very slow",
+        NetworkBufferPreset::Custom { .. } => "Custom",
     }
 }
 
@@ -371,15 +617,18 @@ mod tests {
     use audio_types::FixedStr;
 
     #[test]
-    fn bus_letters_follow_the_sink() {
+    fn every_bus_is_an_a_bus_whatever_is_attached() {
         let mut s = sample_snapshot();
-        assert_eq!(bus_name(&s, 0), "B1");
-        assert_eq!(bus_name(&s, 2), "B3");
+        let before: Vec<String> = (0..MAX_BUSES).map(|b| bus_name(&s, b)).collect();
+        assert_eq!(before[0], "A1");
+        assert_eq!(before[15], "A16");
         s.buses[1].config.sink = SinkEndpoint::HardwareOutput {
             device_id: FixedStr::from_str_trunc("x"),
         };
-        assert_eq!(bus_name(&s, 1), "A1");
-        assert_eq!(bus_name(&s, 2), "B2", "B counts only the B buses");
+        s.buses[2].config.sink = SinkEndpoint::VirtualMic { index: 0 };
+        let after: Vec<String> = (0..MAX_BUSES).map(|b| bus_name(&s, b)).collect();
+        assert_eq!(before, after, "attaching a device must not rename a bus");
+        assert!(after.iter().all(|n| n.starts_with('A')));
     }
 
     #[test]
@@ -392,6 +641,43 @@ mod tests {
         s.buses[4].config.sink = SinkEndpoint::VirtualMic { index: 0 };
         v.size_to(&s);
         assert_eq!((v.strips_shown, v.buses_shown), (7, 5));
+    }
+
+    #[test]
+    fn stream_rows_count_as_use_of_their_strip_and_bus() {
+        let mut v = ViewState::default();
+        let mut s = sample_snapshot();
+        let mut incoming = crate::network::blank_incoming(&s, 0);
+        incoming.strip = 6;
+        s.incoming[0].stream = Some(incoming);
+        let mut outgoing = crate::network::blank_outgoing(0);
+        outgoing.bus = 5;
+        s.outgoing[2].stream = Some(outgoing);
+        v.size_to(&s);
+        assert_eq!((v.strips_shown, v.buses_shown), (7, 6));
+
+        // A row added after the window opened is revealed, and nothing is ever hidden again.
+        incoming.strip = 7;
+        s.incoming[1].stream = Some(incoming);
+        v.reveal(&s);
+        assert_eq!((v.strips_shown, v.buses_shown), (8, 6));
+        v.reveal(&sample_snapshot());
+        assert_eq!((v.strips_shown, v.buses_shown), (8, 6));
+    }
+
+    #[test]
+    fn titles_drop_default_names() {
+        let mut s = sample_snapshot();
+        s.buses[1].config.label = audio_types::FixedStr::from_str_trunc("Bus 2");
+        assert_eq!(bus_title(&s, 1), "A2");
+        s.buses[1].config.label = audio_types::FixedStr::from_str_trunc("Chat");
+        assert_eq!(bus_title(&s, 1), "A2 Chat");
+        s.strips[2].config.label = audio_types::FixedStr::from_str_trunc("Strip 3");
+        assert_eq!(strip_title(&s, 2), "Strip 3");
+        s.strips[2].config.label = audio_types::FixedStr::from_str_trunc("Desk");
+        assert_eq!(strip_title(&s, 2), "3 Desk");
+        assert_eq!(ip_text([0, 0, 0, 0]), "");
+        assert_eq!(ip_text([10, 0, 0, 7]), "10.0.0.7");
     }
 
     #[test]

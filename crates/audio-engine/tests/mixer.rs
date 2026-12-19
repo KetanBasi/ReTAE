@@ -3,7 +3,7 @@
 mod common;
 
 use audio_types::{
-    BusId, Compressor, EngineCommand as C, EqBand, Gate, StripDsp, StripId, load_f32,
+    BusId, Compressor, EngineCommand as C, EqKind, Gate, StripDsp, StripId, load_f32,
 };
 use common::*;
 use core::sync::atomic::Ordering::Relaxed;
@@ -391,8 +391,8 @@ fn detach_silences_and_reattach_discards_stale_audio() {
 
 #[test]
 fn invalid_commands_are_rejected_and_change_nothing() {
-    use audio_engine::{input_slot, output_slot};
-    use audio_types::PortSlot;
+    use audio_engine::{input_slot, output_slot, tap_slot};
+    use audio_types::{AnalyzerSource, PortSlot};
     let mut r = Rig::unity();
     r.attach_input(1, 2); // slot 1 belongs to strip 1
     let nan = f32::NAN;
@@ -438,7 +438,7 @@ fn invalid_commands_are_rejected_and_change_nothing() {
         },
         C::AttachStripInput {
             strip: s(2),
-            slot: PortSlot(48),
+            slot: PortSlot(48), // a bus-tap slot
             channels: 2,
         },
         C::AttachBusOutput {
@@ -474,12 +474,96 @@ fn invalid_commands_are_rejected_and_change_nothing() {
             channels: 2,
         },
     ];
-    let mut dsp = StripDsp::default();
-    dsp.comp.ratio = nan;
-    bad.push(C::SetStripDsp { strip: s(0), dsp });
-    let mut eq = [EqBand::default(); 3];
-    eq[1].freq_hz = nan;
-    bad.push(C::SetBusEq { bus: b(0), eq });
+    // DSP, depth, taps and analyzer.
+    let loud = band(1, EqKind::Bell, 1000.0, 24.0, 1.0);
+    let comp = Compressor {
+        ratio: nan,
+        enabled: true,
+        ..Compressor::default()
+    };
+    let gate = Gate {
+        threshold_db: nan,
+        enabled: true,
+        ..Gate::default()
+    };
+    let mut broken = loud;
+    broken.freq_hz = nan;
+    bad.extend([
+        C::SetStripComp { strip: s(0), comp },
+        C::SetStripGate { strip: s(0), gate },
+        C::SetStripDepth {
+            strip: s(0),
+            depth: nan,
+        },
+        C::SetStripDepth {
+            strip: s(16),
+            depth: 1.0,
+        },
+        C::SetStripEqBand {
+            strip: s(0),
+            band: 12,
+            params: loud,
+        },
+        C::SetStripEqBand {
+            strip: s(16),
+            band: 1,
+            params: loud,
+        },
+        C::SetStripEqBand {
+            strip: s(0),
+            band: 1,
+            params: broken,
+        },
+        C::SetBusEqBand {
+            bus: b(0),
+            band: 12,
+            params: loud,
+        },
+        C::SetBusEqBand {
+            bus: b(16),
+            band: 1,
+            params: loud,
+        },
+        C::SetBusEqBand {
+            bus: b(0),
+            band: 1,
+            params: broken,
+        },
+        C::AttachBusTap {
+            bus: b(16),
+            slot: tap_slot(0),
+            channels: 2,
+        },
+        C::AttachBusTap {
+            bus: b(0),
+            slot: output_slot(0),
+            channels: 2,
+        },
+        C::AttachBusTap {
+            bus: b(0),
+            slot: PortSlot(64),
+            channels: 2,
+        },
+        C::AttachBusTap {
+            bus: b(0),
+            slot: tap_slot(0),
+            channels: 0,
+        },
+        C::AttachBusTap {
+            bus: b(0),
+            slot: tap_slot(0),
+            channels: 9,
+        },
+        C::DetachBusTap {
+            slot: input_slot(0),
+        },
+        C::SetAnalyzer {
+            source: AnalyzerSource::Strip(s(16)),
+        },
+        C::SetAnalyzer {
+            source: AnalyzerSource::Bus(b(16)),
+        },
+    ]);
 
     let before = r.h.stats.rejected_commands.load(Relaxed);
     let n = bad.len() as u32;
@@ -579,16 +663,13 @@ fn load_meter_reports_work_done() {
     r.attach_output(0, 2);
     let mut dsp = StripDsp::default();
     dsp.comp.enabled = true;
-    dsp.eq[1] = EqBand {
-        enabled: true,
-        freq_hz: 1000.0,
-        gain_db: 6.0,
-        q: 1.0,
-    };
+    dsp.eq[1] = band(1, EqKind::Bell, 1000.0, 6.0, 1.0);
     for i in 0..8 {
         r.attach_input(i, 2);
         r.route(i, 0, 0.0, false);
-        r.send(C::SetStripDsp { strip: s(i), dsp });
+        for c in dsp_commands(i, &dsp) {
+            r.send(c);
+        }
     }
     let g = tone(0.05, 440.0);
     let feeds: Vec<(u8, Sig)> = (0..8).map(|i| (i, &g as Sig)).collect();
@@ -739,19 +820,16 @@ fn command_drain_is_bounded_per_block() {
 fn set_dsp(r: &mut Rig, f: impl FnOnce(&mut StripDsp)) {
     let mut dsp = StripDsp::default();
     f(&mut dsp);
-    r.send(C::SetStripDsp { strip: s(0), dsp });
+    for c in dsp_commands(0, &dsp) {
+        r.send(c);
+    }
 }
 
 #[test]
 fn eq_band_changes_the_level_at_its_frequency() {
     let mut r = Rig::unity();
     set_dsp(&mut r, |d| {
-        d.eq[1] = EqBand {
-            enabled: true,
-            freq_hz: 1000.0,
-            gain_db: 12.0,
-            q: 1.0,
-        };
+        d.eq[1] = band(1, EqKind::Bell, 1000.0, 12.0, 1.0);
     });
     let out = r.run(0, 0, 100, tone(0.1, 1000.0));
     let l = tail(&out, 2, 0, 4800);

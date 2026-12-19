@@ -28,8 +28,8 @@
 //!   the first place, so they reach the handler from anyone; the handler is responsible for
 //!   not being abusable (LAN-only sources, rate limits; see `service.rs`).
 
-use crate::packet::{PacketError, parse_audio_packet};
-use crate::stream::StreamRx;
+use crate::packet::{PacketError, ParsedAudio, RxPayload, parse_audio_packet};
+use crate::stream::{FORMAT_OPUS, StreamRx};
 use audio_types::{FixedStr, LanRxConfig, MAX_LAN_STREAMS, VbanParseError, VbanSubProtocol};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
@@ -132,6 +132,8 @@ pub struct SeenSender {
     pub name: FixedStr<16>,
     pub channels: u16,
     pub sample_rate: u32,
+    /// `VbanDataType` byte, or [`FORMAT_OPUS`](crate::stream::FORMAT_OPUS).
+    pub format: u8,
     pub packets: u32,
     /// Filled in by [`RxStats::seen_senders`].
     pub ms_ago: u32,
@@ -167,13 +169,20 @@ impl RxStats {
             .collect()
     }
 
-    fn note_seen(&self, ip: Ipv4Addr, name: FixedStr<16>, channels: u16, sample_rate: u32) {
+    fn note_seen(&self, ip: Ipv4Addr, packet: &ParsedAudio<'_>) {
+        let h = &packet.header;
+        let (name, channels, sample_rate) = (h.stream_name, h.channels, h.sample_rate);
+        let format = match packet.payload {
+            RxPayload::Pcm { data_type, .. } => data_type as u8,
+            RxPayload::Opus(_) => FORMAT_OPUS,
+        };
         let mut list = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         let now = Some(Instant::now());
         if let Some(s) = list.iter_mut().find(|s| s.ip == ip && s.name == name) {
             s.packets = s.packets.saturating_add(1);
             s.channels = channels;
             s.sample_rate = sample_rate;
+            s.format = format;
             s.last = now;
             return;
         }
@@ -185,6 +194,7 @@ impl RxStats {
             name,
             channels,
             sample_rate,
+            format,
             packets: 1,
             ms_ago: 0,
             last: now,
@@ -526,13 +536,11 @@ impl Worker {
                     }
                     Route::Rejected => {
                         self.stats.rejected.fetch_add(1, Relaxed);
-                        self.stats
-                            .note_seen(*src.ip(), h.stream_name, h.channels, h.sample_rate);
+                        self.stats.note_seen(*src.ip(), &parsed);
                     }
                     Route::NoStream => {
                         self.stats.unmatched.fetch_add(1, Relaxed);
-                        self.stats
-                            .note_seen(*src.ip(), h.stream_name, h.channels, h.sample_rate);
+                        self.stats.note_seen(*src.ip(), &parsed);
                     }
                 }
             }
@@ -784,6 +792,8 @@ mod tests {
             (seen[0].ip, seen[0].name.as_str(), seen[0].packets),
             (LOOPBACK, "m", 5)
         );
+        // The format on the wire is reported too (the test sender uses 16-bit PCM or float).
+        assert!(seen[0].format <= 7, "{}", seen[0].format);
 
         // Adding the sender to the allow list takes effect immediately.
         sock.set_policy(allow_loopback()).unwrap();

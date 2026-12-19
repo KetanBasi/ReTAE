@@ -12,16 +12,17 @@ use crate::block::{BlockConsts, Scratch};
 use crate::bus::Bus;
 use crate::dsp::biquad::EqChain;
 use crate::dsp::util::{FADER_MAX_DB, SAMPLE_RATE, fader_to_lin, finite_clamp};
-use crate::params::{sanitize_bands, sanitize_dsp};
+use crate::params::{sanitize_band, sanitize_comp, sanitize_depth, sanitize_gate, sanitize_limit};
 use crate::ports::{
-    ControlPorts, EnginePorts, create_port_pool, discard_all, input_index, output_index,
+    ControlPorts, EnginePorts, TAP_PORTS, align_to_frames, create_port_pool, discard_all,
+    input_index, output_index, tap_index, write_interleaved_padded, write_mono_mix,
 };
 use crate::stats::EngineStats;
 use crate::strip::{Strip, StripTelemetry};
 use assert_no_alloc::assert_no_alloc;
 use audio_types::{
-    ClockDomain, ENGINE_BLOCK_FRAMES, EngineCommand, MAX_BUSES, MAX_CHANNELS, MAX_STRIPS,
-    Telemetry, store_f32,
+    AnalyzerSource, ClockDomain, ENGINE_BLOCK_FRAMES, EQ_BANDS, EngineCommand, MAX_BUSES,
+    MAX_CHANNELS, MAX_STRIPS, Telemetry, store_f32,
 };
 use core::sync::atomic::Ordering;
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -31,11 +32,23 @@ use std::time::Instant;
 /// Upper bound on commands applied per chunk, so a command flood can't starve the audio.
 pub const MAX_COMMANDS_PER_BLOCK: usize = 256;
 /// Default command-queue capacity (control thread -> RT thread).
-pub const DEFAULT_COMMAND_CAPACITY: usize = 1024;
+// ? Applying a whole profile is about 900 commands (12 EQ slots per strip and per bus, each its
+// ? own command so that `EngineCommand` stays small): this leaves room for two in a row.
+pub const DEFAULT_COMMAND_CAPACITY: usize = 2048;
 /// -90 dBFS. `Telemetry::any_audio_active` is true above this (PLAN.md §11 S1).
 const ACTIVITY_THRESHOLD_LIN: f32 = 3.162_277_7e-5;
 /// Smoothing for the published load figure (EMA, per `process_block` call).
 const LOAD_EMA: f32 = 0.1;
+
+/// An attached bus tap; its index is the index of the tap ring.
+#[derive(Clone, Copy, Debug)]
+struct Tap {
+    bus: usize,
+    /// Channels per frame in the ring.
+    channels: usize,
+    /// The ring may have been left mid-frame (it carried another width): pad before writing.
+    align: bool,
+}
 
 pub struct MixerEngine {
     strips: [Strip; MAX_STRIPS],
@@ -46,6 +59,9 @@ pub struct MixerEngine {
     stats: Arc<EngineStats>,
     scratch: Box<Scratch>,
     consts: BlockConsts,
+    taps: [Option<Tap>; TAP_PORTS],
+    /// What feeds the analyzer ring.
+    analyzer: AnalyzerSource,
     /// Mute / solo targets need recomputing (a flag changed, or a strip was attached).
     routing_dirty: bool,
     load_ema: f32,
@@ -56,7 +72,7 @@ pub struct EngineHandles {
     /// Send `EngineCommand`s here. Single producer: wrap in a `Mutex` if several control
     /// threads need to send (that's fine, the control thread may lock).
     pub commands: Producer<EngineCommand>,
-    /// The non-RT halves of the 48 port rings.
+    /// The non-RT halves of the 64 port rings and of the analyzer ring.
     pub ports: ControlPorts,
     pub telemetry: Arc<Telemetry>,
     pub stats: Arc<EngineStats>,
@@ -96,6 +112,8 @@ impl MixerEngine {
             stats,
             scratch: Scratch::new(),
             consts: BlockConsts::default(),
+            taps: [None; TAP_PORTS],
+            analyzer: AnalyzerSource::Off,
             routing_dirty: true,
             load_ema: 0.0,
         }
@@ -147,10 +165,17 @@ impl MixerEngine {
             stats,
             scratch,
             consts,
+            taps,
+            analyzer,
             ..
         } = self;
         let tel: &Telemetry = telemetry;
         let stats: &EngineStats = stats;
+        let (analyzed_strip, analyzed_bus) = match *analyzer {
+            AnalyzerSource::Off => (None, None),
+            AnalyzerSource::Strip(s) => (Some(usize::from(s.0)), None),
+            AnalyzerSource::Bus(b) => (None, Some(usize::from(b.0))),
+        };
 
         // Bus accumulators start from silence (only the ones in use).
         for (b, bus) in buses.iter().enumerate() {
@@ -206,8 +231,33 @@ impl MixerEngine {
                     frames,
                 );
             }
+            // ? A chain nobody is hearing jumps to its settings, so that it does not glide
+            // ? from stale ones (or hold a stale dynamic gain) when audio arrives.
+            for (strip, &on) in quad.iter_mut().zip(&on) {
+                if !on {
+                    strip.eq_mut().settle();
+                }
+            }
+            // The analyzer listens here: after the EQ, before the compressor changes `buf`.
+            if let Some(m) = analyzed_strip
+                .and_then(|s| s.checked_sub(base))
+                .filter(|&m| m < 4)
+            {
+                let strip = &mut quad[m];
+                // ? An unattached strip's scratch block holds another strip's old audio:
+                // ? 0 channels writes silence instead.
+                let channels = if on[m] { strip.channels } else { 0 };
+                write_mono_mix(
+                    &mut ports.analyzer,
+                    &scratch.strip_buf[m],
+                    channels,
+                    frames,
+                    &mut scratch.interleave,
+                );
+                publish_band_gains(strip.eq_mut(), tel);
+            }
 
-            // Stage 3: compressor, mute/solo, sends, fader, meter.
+            // Stage 3: compressor, mute/solo, depth, sends, fader, meter.
             for (m, (strip, buf)) in quad
                 .iter_mut()
                 .zip(scratch.strip_buf.iter_mut())
@@ -245,6 +295,25 @@ impl MixerEngine {
                 frames,
             );
         }
+        // The analyzed bus, post-EQ and before its gain/mute.
+        if let Some(b) = analyzed_bus {
+            let bus = &mut buses[b];
+            // ? An inactive bus's accumulator is stale: write silence.
+            let channels = if scratch.bus.active[b] {
+                bus.channels
+            } else {
+                bus.eq_mut().settle();
+                0
+            };
+            write_mono_mix(
+                &mut ports.analyzer,
+                &scratch.bus_acc[b],
+                channels,
+                frames,
+                &mut scratch.interleave,
+            );
+            publish_band_gains(bus.eq_mut(), tel);
+        }
 
         // Bus gain, meter, output and recorder rings.
         for (b, bus) in buses.iter_mut().enumerate() {
@@ -263,6 +332,28 @@ impl MixerEngine {
                 loudest = loudest.max(peak);
             } else {
                 bus.idle(consts, &tel.buses[b]);
+            }
+        }
+
+        // Bus taps: copies of the finished buses for the outgoing streams.
+        for (tap, ring) in taps.iter_mut().zip(ports.taps.iter_mut()) {
+            let Some(tap) = tap else { continue };
+            if tap.align {
+                if !align_to_frames(ring, tap.channels) {
+                    stats.tap_overruns.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                tap.align = false;
+            }
+            if !write_interleaved_padded(
+                ring,
+                &scratch.bus_acc[tap.bus],
+                buses[tap.bus].channels,
+                tap.channels,
+                frames,
+                &mut scratch.interleave,
+            ) {
+                stats.tap_overruns.fetch_add(1, Ordering::Relaxed);
             }
         }
 
@@ -288,9 +379,19 @@ impl MixerEngine {
                 used[b] |= send.enabled;
             }
         }
-        for (b, bus) in self.buses.iter().enumerate() {
+        // The widest tap on each bus (0 = not tapped).
+        let mut tapped = [0_usize; MAX_BUSES];
+        for tap in self.taps.iter().flatten() {
+            tapped[tap.bus] = tapped[tap.bus].max(tap.channels);
+        }
+        for (b, bus) in self.buses.iter_mut().enumerate() {
+            // ? Without a device output nothing else says how wide the bus is.
+            if bus.output_slot.is_none() && tapped[b] > 0 {
+                bus.set_width(tapped[b]);
+            }
             self.scratch.bus.channels[b] = bus.channels;
-            self.scratch.bus.active[b] = bus.output_slot.is_some() || bus.record || used[b];
+            self.scratch.bus.active[b] =
+                bus.output_slot.is_some() || bus.record || used[b] || tapped[b] > 0;
         }
     }
     // !SECTION: Routing bookkeeping
@@ -353,14 +454,65 @@ impl MixerEngine {
                 s.solo = solo;
                 self.routing_dirty = true;
             }
-            C::SetStripDsp { strip, dsp } => {
-                let Some(dsp) = sanitize_dsp(&dsp) else {
+            C::SetStripDepth { strip, depth } => {
+                let Some(depth) = sanitize_depth(depth) else {
                     bail!()
                 };
                 let Some(s) = self.strips.get_mut(strip.0 as usize) else {
                     bail!()
                 };
-                s.apply_dsp(dsp);
+                s.depth.set(depth);
+            }
+            C::SetStripFx { strip, fx } => {
+                let Some(fx) = fx.sanitized() else { bail!() };
+                let Some(s) = self.strips.get_mut(strip.0 as usize) else {
+                    bail!()
+                };
+                s.fx.set(fx);
+            }
+            C::SetStripGate { strip, gate } => {
+                let Some(gate) = sanitize_gate(&gate) else {
+                    bail!()
+                };
+                let Some(s) = self.strips.get_mut(strip.0 as usize) else {
+                    bail!()
+                };
+                s.set_gate(gate);
+            }
+            C::SetStripComp { strip, comp } => {
+                let Some(comp) = sanitize_comp(&comp) else {
+                    bail!()
+                };
+                let Some(s) = self.strips.get_mut(strip.0 as usize) else {
+                    bail!()
+                };
+                s.set_comp(comp);
+            }
+            C::SetStripLimit { strip, limit_db } => {
+                let Some(limit_db) = sanitize_limit(limit_db) else {
+                    bail!()
+                };
+                let Some(s) = self.strips.get_mut(strip.0 as usize) else {
+                    bail!()
+                };
+                s.set_limit(limit_db);
+            }
+            C::SetStripEqBand {
+                strip,
+                band,
+                params,
+            } => {
+                let slot = usize::from(band);
+                let Some(params) = sanitize_band(&params) else {
+                    bail!()
+                };
+                if slot >= EQ_BANDS {
+                    bail!()
+                }
+                let Some(s) = self.strips.get_mut(strip.0 as usize) else {
+                    bail!()
+                };
+                s.eq_mut().set_band(slot, params);
             }
             C::SetRouteSend { strip, bus, send } => {
                 let Some(db) = finite_clamp(send.gain_db, -200.0, FADER_MAX_DB) else {
@@ -395,14 +547,30 @@ impl MixerEngine {
                 b.mute = mute;
                 b.update_level_target();
             }
-            C::SetBusEq { bus, eq } => {
-                let Some(eq) = sanitize_bands(&eq) else {
+            C::SetStripMode { strip, mode } => {
+                let Some(s) = self.strips.get_mut(strip.0 as usize) else {
                     bail!()
                 };
+                s.mode.set(mode);
+            }
+            C::SetBusMode { bus, mode } => {
                 let Some(b) = self.buses.get_mut(bus.0 as usize) else {
                     bail!()
                 };
-                b.eq.set_bands(&eq);
+                b.mode.set(mode);
+            }
+            C::SetBusEqBand { bus, band, params } => {
+                let slot = usize::from(band);
+                let Some(params) = sanitize_band(&params) else {
+                    bail!()
+                };
+                if slot >= EQ_BANDS {
+                    bail!()
+                }
+                let Some(b) = self.buses.get_mut(bus.0 as usize) else {
+                    bail!()
+                };
+                b.eq.set_band(slot, params);
             }
             C::SetBusRecord { bus, enabled } => {
                 let Some(b) = self.buses.get_mut(bus.0 as usize) else {
@@ -500,7 +668,55 @@ impl MixerEngine {
                 };
                 b.detach();
             }
+            C::AttachBusTap {
+                bus,
+                slot,
+                channels,
+            } => {
+                let ch = channels as usize;
+                let bi = bus.0 as usize;
+                let Some(idx) = tap_index(slot) else { bail!() };
+                if bi >= MAX_BUSES || !(1..=MAX_CHANNELS).contains(&ch) {
+                    bail!()
+                }
+                self.taps[idx] = Some(Tap {
+                    bus: bi,
+                    channels: ch,
+                    align: true,
+                });
+                self.ports.tap_busy[idx].store(true, Ordering::Release);
+            }
+            C::DetachBusTap { slot } => {
+                let Some(idx) = tap_index(slot) else { bail!() };
+                self.taps[idx] = None;
+                // ? `Release`: whoever reads `false` also sees every sample written before it.
+                self.ports.tap_busy[idx].store(false, Ordering::Release);
+            }
+            C::SetAnalyzer { source } => {
+                let valid = match source {
+                    AnalyzerSource::Off => true,
+                    AnalyzerSource::Strip(s) => usize::from(s.0) < MAX_STRIPS,
+                    AnalyzerSource::Bus(b) => usize::from(b.0) < MAX_BUSES,
+                };
+                if !valid {
+                    bail!()
+                }
+                if source != self.analyzer {
+                    self.analyzer = source;
+                    // Numbers of the previous channel must not linger.
+                    for gain in &self.telemetry.analyzer_gain_db {
+                        store_f32(gain, 0.0);
+                    }
+                }
+            }
         }
     }
     // !SECTION: Command handling
+}
+
+/// Mirror the gain every EQ slot of `eq` is applying into the telemetry (12 relaxed stores).
+fn publish_band_gains(eq: &EqChain, tel: &Telemetry) {
+    for (slot, cell) in tel.analyzer_gain_db.iter().enumerate() {
+        store_f32(cell, eq.effective_gain_db(slot));
+    }
 }

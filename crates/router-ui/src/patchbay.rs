@@ -2,7 +2,8 @@
 //!
 //! * A card is 52 px high: handle, kind badge, label, fader, Mute/Solo, expand arrow, and a
 //!   socket on its inner edge. The meter is the card's background.
-//! * Drag from a source socket to a bus socket to make the send. Right-click a wire for its gain.
+//! * Drag from a source socket to a bus socket to make the send; drag onto a bus it already
+//!   feeds to remove it. Right-click a wire for its level; Shift+click or Ctrl+click removes it.
 //! * `▾` opens the card's drawer in place (sources, send faders, pan); "Inspector" opens the same
 //!   inspector the strips view uses, in a column on the right.
 //! * Drag a source card by its handle to reorder. RichMotion springs the other cards aside and
@@ -11,15 +12,21 @@
 //! Wires and cards are drawn from the newest snapshot. A gesture only collects `Command`s in
 //! `cx.out` (CLAUDE.md law 5): nothing here touches the engine.
 
+use crate::controls::{hslider, toggle_button};
 use crate::motion::{self, Spring};
+use crate::network::{Tone, bus_sends, worst};
 use crate::strips::{link_line, sink_picker, source_picker, truncate};
-use crate::view::{Ctx, Target, bus_name};
-use crate::widgets::{self, FADER_MAX_DB, FADER_MIN_DB, db_text, meter_fill};
+use crate::theme;
+use crate::view::{Ctx, Target, bus_hint, bus_name, network_name};
+use crate::widgets::ShowSnapped as _;
+use crate::widgets::{
+    self, BRIGHT, DEPTH, ECHO, GAIN, MOD_DEPTH, MOD_RATE, PAN, db_to_pos, pos_to_db,
+};
 use app_core::types::Command;
 use audio_types::{MAX_BUSES, MAX_STRIPS, RouteSend, SourceEndpoint};
 use egui::{
-    Align, Button, Color32, Layout, Pos2, Rect, RichText, Sense, Shape, Slider, Stroke, TextEdit,
-    Ui, UiBuilder, WidgetType, pos2, vec2,
+    Align, Button, Color32, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Shape, Stroke,
+    TextEdit, Ui, UiBuilder, WidgetType, pos2, vec2,
 };
 
 /// Height of a collapsed card.
@@ -27,16 +34,19 @@ pub const CARD_H: f32 = 52.0;
 const GAP: f32 = 6.0;
 const ROW_H: f32 = 26.0;
 const SOCKET_R: f32 = 6.5;
+/// Room beside a card's socket, so the socket and its grab area are never cut off or covered by
+/// the scroll bar.
+const SOCKET_GUTTER: f32 = SOCKET_R + 6.0;
 /// How close a wire end has to be to a socket to connect, and a click to a wire to pick it.
 const SOCKET_HIT: f32 = 16.0;
 const WIRE_HIT: f32 = 8.0;
-const MIN_COL: f32 = 300.0;
-const MAX_COL: f32 = 420.0;
+const MIN_COL: f32 = 340.0;
+const MAX_COL: f32 = 440.0;
 const MIN_WIRE_SPACE: f32 = 40.0;
+/// The line above the columns: a hint, or the controls of the selected wire.
+const BAR_H: f32 = 26.0;
 const WIRE_COLOR: Color32 = Color32::from_rgb(80, 150, 220);
 const SELECTED_COLOR: Color32 = Color32::from_rgb(245, 245, 250);
-const MUTE_COLOR: Color32 = Color32::from_rgb(190, 60, 50);
-const SOLO_COLOR: Color32 = Color32::from_rgb(200, 170, 40);
 /// A strip quieter than this has nothing flowing down its wires.
 const ACTIVE_DB: f32 = -50.0;
 
@@ -61,6 +71,8 @@ pub struct PatchState {
     bus_sockets: Vec<(u8, Pos2)>,
     /// A label being typed into.
     editing: Option<(Target, String)>,
+    /// The visible part of the (sources, buses) columns last frame, scroll bars excluded.
+    pub views: Option<(Rect, Rect)>,
 }
 
 impl PatchState {
@@ -73,14 +85,16 @@ impl PatchState {
 
 // SECTION: Sizes
 fn drawer_h_strip(buses: usize) -> f32 {
-    12.0 + 44.0 + buses as f32 * ROW_H + ROW_H + 34.0
+    // Picker and status line, one row per send, pan, distance, the four IntelliPan sliders, the
+    // inspector button.
+    12.0 + 36.0 + buses as f32 * ROW_H + 6.0 * ROW_H + 22.0
 }
 
 const DRAWER_H_BUS: f32 = 12.0 + 44.0 + 34.0;
 
 fn strip_h(cx: &Ctx<'_>, i: usize) -> f32 {
     if cx.snap.ui.strips[i].expanded_in_cards {
-        CARD_H + drawer_h_strip(cx.view.buses_shown)
+        CARD_H + drawer_h_strip(cx.visible_buses().len())
     } else {
         CARD_H
     }
@@ -121,12 +135,16 @@ pub fn patchbay(ui: &mut Ui, cx: &mut Ctx<'_>) {
     }
     drop_stale_selection(cx);
 
-    // The background takes right-clicks on wires. It is created first, so every card and socket
-    // is above it and takes its own clicks.
+    // The background takes clicks on wires. It is created first, so every card and socket is
+    // above it and takes its own clicks.
     let area = ui.available_rect_before_wrap();
     let bg = ui.interact(area, ui.id().with("patchbay-bg"), Sense::click());
-    let wire_bar_h = wire_bar(ui, cx);
-    let area = Rect::from_min_max(pos2(area.min.x, area.min.y + wire_bar_h), area.max);
+    wire_bar(
+        ui,
+        cx,
+        Rect::from_min_size(area.min, vec2(area.width(), BAR_H)),
+    );
+    let area = Rect::from_min_max(pos2(area.min.x, area.min.y + BAR_H + 4.0), area.max);
 
     let inspector_w = if inspector_open {
         crate::inspector::DRAWER_W + 8.0
@@ -140,21 +158,26 @@ pub fn patchbay(ui: &mut Ui, cx: &mut Ctx<'_>) {
         pos2(area.min.x + usable - col_w, area.min.y),
         vec2(col_w, area.height()),
     );
+    // Cards leave the scroll bar and the socket their own room.
+    let card_w = col_w - ui.spacing().scroll.allocated_width() - SOCKET_GUTTER;
 
     let mut sources: Vec<(u8, Pos2)> = Vec::new();
-    ui.scope_builder(UiBuilder::new().max_rect(left), |ui| {
-        egui::ScrollArea::vertical()
-            .id_salt("patchbay-sources")
-            .auto_shrink([false, false])
-            .show(ui, |ui| source_column(ui, cx, col_w, &mut sources));
-    });
+    let mut left_ui = ui.new_child(UiBuilder::new().id_salt("patch-left").max_rect(left));
+    let seen_left = egui::ScrollArea::vertical()
+        .id_salt("patchbay-sources")
+        .auto_shrink([false, false])
+        .show_snapped(&mut left_ui, |ui| {
+            source_column(ui, cx, card_w, &mut sources)
+        })
+        .inner_rect;
     let mut buses: Vec<(u8, Pos2)> = Vec::new();
-    ui.scope_builder(UiBuilder::new().max_rect(right), |ui| {
-        egui::ScrollArea::vertical()
-            .id_salt("patchbay-buses")
-            .auto_shrink([false, false])
-            .show(ui, |ui| bus_column(ui, cx, col_w, &mut buses));
-    });
+    let mut right_ui = ui.new_child(UiBuilder::new().id_salt("patch-right").max_rect(right));
+    let seen_right = egui::ScrollArea::vertical()
+        .id_salt("patchbay-buses")
+        .auto_shrink([false, false])
+        .show_snapped(&mut right_ui, |ui| bus_column(ui, cx, card_w, &mut buses))
+        .inner_rect;
+    cx.view.patch.views = Some((seen_left, seen_right));
 
     if let Some(t) = cx.view.drawer {
         let rect = Rect::from_min_size(
@@ -170,16 +193,28 @@ pub fn patchbay(ui: &mut Ui, cx: &mut Ctx<'_>) {
         pos2(area.min.x, area.min.y),
         pos2(area.min.x + usable, area.max.y),
     );
-    draw_wires(ui, cx, wires, &sources, &buses);
-    cx.view.patch.bus_sockets = buses;
+    // The wire under the pointer, in the gap where a click picks it.
+    let pointer = ui.input(|i| i.pointer.interact_pos());
+    let hovered = pointer
+        .filter(|_| bg.hovered() && cx.view.patch.wiring.is_none())
+        .and_then(|p| wire_at(cx, &sources, &buses, p));
+    draw_wires(ui, cx, wires, &sources, &buses, hovered);
+    cx.view.patch.bus_sockets = buses.clone();
 
-    // Clicking a wire (in the gap, where nothing else is) picks it; clicking empty space drops it.
-    if bg.secondary_clicked() {
-        if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
-            cx.view.patch.selected = wire_at(cx, &sources, p);
+    // Clicking a wire picks or removes it; clicking empty space drops the selection.
+    // ? `command` is Cmd on a Mac and the same as `ctrl` elsewhere.
+    let remove = ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command);
+    if bg.clicked() && remove {
+        if let Some((s, b)) = pointer.and_then(|p| wire_at(cx, &sources, &buses, p)) {
+            disconnect(cx, s, b);
         }
+    } else if bg.secondary_clicked() {
+        cx.view.patch.selected = pointer.and_then(|p| wire_at(cx, &sources, &buses, p));
     } else if bg.clicked() {
         cx.view.patch.selected = None;
+    }
+    if hovered.is_some() {
+        bg.on_hover_text_at_pointer("Right-click: level. Shift+click or Ctrl+click: remove.");
     }
 
     // ? A gesture whose widget vanished (a card scrolled away, the window lost the mouse) would
@@ -187,6 +222,21 @@ pub fn patchbay(ui: &mut Ui, cx: &mut Ctx<'_>) {
     if !ui.input(|i| i.pointer.any_down()) {
         cx.view.patch.wiring = None;
         cx.view.patch.held = None;
+    }
+}
+
+fn disconnect(cx: &mut Ctx<'_>, s: u8, b: u8) {
+    let send = cx.snap.strips[usize::from(s)].config.sends[usize::from(b)];
+    cx.out.send(Command::Route {
+        strip: s,
+        bus: b,
+        send: RouteSend {
+            enabled: false,
+            ..send
+        },
+    });
+    if cx.view.patch.selected == Some((s, b)) {
+        cx.view.patch.selected = None;
     }
 }
 
@@ -205,64 +255,61 @@ fn drop_stale_selection(cx: &mut Ctx<'_>) {
     }
 }
 
-/// The inline bar for the selected wire. Returns its height.
-fn wire_bar(ui: &mut Ui, cx: &mut Ctx<'_>) -> f32 {
+/// The line above the columns: how to use the wires, or the selected wire's controls. It always
+/// takes the same room, so picking a wire does not move the cards.
+fn wire_bar(ui: &mut Ui, cx: &mut Ctx<'_>, rect: Rect) {
+    let mut bar = ui.new_child(
+        UiBuilder::new()
+            .id_salt("patch-wire-bar")
+            .max_rect(rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    let ui = &mut bar;
     let Some((s, b)) = cx.view.patch.selected else {
-        return 0.0;
+        ui.label(
+            RichText::new(
+                "Drag a socket to a bus to connect, again to disconnect. \
+                 Right-click a wire for its level, Shift or Ctrl+click removes it.",
+            )
+            .size(12.0)
+            .color(theme::TEXT_WEAK),
+        );
+        return;
     };
     let send = cx.snap.strips[usize::from(s)].config.sends[usize::from(b)];
     let label = cx.snap.strips[usize::from(s)].config.label;
-    let top = ui.cursor().min.y;
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(format!(
-                "{} ➡ {}",
-                truncate(label.as_str(), 14),
-                bus_name(cx.snap, usize::from(b))
-            ))
-            .strong(),
-        );
-        let mut gain = send.gain_db;
-        ui.spacing_mut().slider_width = 220.0;
-        let r = ui.add(Slider::new(&mut gain, FADER_MIN_DB..=FADER_MAX_DB).suffix(" dB"));
-        widgets::name(
-            &r,
-            WidgetType::Slider,
-            format!("Wire gain strip {} bus {}", s + 1, b + 1),
-        );
-        if r.changed() {
-            cx.out.send(Command::Route {
-                strip: s,
-                bus: b,
-                send: RouteSend {
-                    gain_db: gain,
-                    ..send
-                },
-            });
-        }
-        let cut = ui.button("Disconnect");
-        widgets::name(
-            &cut,
-            WidgetType::Button,
-            format!("Disconnect strip {} from bus {}", s + 1, b + 1),
-        );
-        if cut.clicked() {
-            cx.out.send(Command::Route {
-                strip: s,
-                bus: b,
-                send: RouteSend {
-                    enabled: false,
-                    ..send
-                },
-            });
-            cx.view.patch.selected = None;
-        }
-        if ui.small_button("✖").on_hover_text("Close").clicked() {
-            cx.view.patch.selected = None;
-        }
-    });
-    ui.add_space(4.0);
-    ui.cursor().min.y - top
+    ui.label(
+        RichText::new(format!(
+            "{} > {}",
+            truncate(label.as_str(), 14),
+            bus_name(cx.snap, usize::from(b))
+        ))
+        .strong(),
+    );
+    let mut gain = send.gain_db;
+    let name = format!("Wire gain strip {} bus {}", s + 1, b + 1);
+    if hslider(ui, &name, &mut gain, &GAIN, 290.0, true).changed() {
+        cx.out.send(Command::Route {
+            strip: s,
+            bus: b,
+            send: RouteSend {
+                gain_db: gain,
+                ..send
+            },
+        });
+    }
+    let cut = ui.button("Disconnect");
+    widgets::name(
+        &cut,
+        WidgetType::Button,
+        format!("Disconnect strip {} from bus {}", s + 1, b + 1),
+    );
+    if cut.clicked() {
+        disconnect(cx, s, b);
+    }
+    if ui.small_button("x").on_hover_text("Close").clicked() {
+        cx.view.patch.selected = None;
+    }
 }
 // !SECTION: The view
 
@@ -285,8 +332,12 @@ fn all_wires(
 }
 
 /// The wire closest to `p`, if one is within reach.
-fn wire_at(cx: &Ctx<'_>, sources: &[(u8, Pos2)], p: Pos2) -> Option<(u8, u8)> {
-    let buses = &cx.view.patch.bus_sockets;
+fn wire_at(
+    cx: &Ctx<'_>,
+    sources: &[(u8, Pos2)],
+    buses: &[(u8, Pos2)],
+    p: Pos2,
+) -> Option<(u8, u8)> {
     all_wires(cx, sources, buses)
         .into_iter()
         .map(|(s, b, w)| (motion::distance_to_wire(&w, p), (s, b)))
@@ -295,7 +346,24 @@ fn wire_at(cx: &Ctx<'_>, sources: &[(u8, Pos2)], p: Pos2) -> Option<(u8, u8)> {
         .map(|(_, sb)| sb)
 }
 
-fn draw_wires(ui: &mut Ui, cx: &Ctx<'_>, clip: Rect, sources: &[(u8, Pos2)], buses: &[(u8, Pos2)]) {
+fn curve_shape(curve: [Pos2; 4], width: f32, color: Color32) -> Shape {
+    // ? egui anti-aliases path strokes, so the Eco profile's static wire is smooth too.
+    Shape::CubicBezier(egui::epaint::CubicBezierShape::from_points_stroke(
+        curve,
+        false,
+        Color32::TRANSPARENT,
+        Stroke::new(width, color),
+    ))
+}
+
+fn draw_wires(
+    ui: &mut Ui,
+    cx: &Ctx<'_>,
+    clip: Rect,
+    sources: &[(u8, Pos2)],
+    buses: &[(u8, Pos2)],
+    hovered: Option<(u8, u8)>,
+) {
     let painter = ui.painter_at(clip);
     let time = ui.input(|i| i.time);
     for (s, b, curve) in all_wires(cx, sources, buses) {
@@ -303,27 +371,21 @@ fn draw_wires(ui: &mut Ui, cx: &Ctx<'_>, clip: Rect, sources: &[(u8, Pos2)], bus
         let live = strip_peak(cx, usize::from(s)) > ACTIVE_DB;
         let (color, width) = if selected {
             (SELECTED_COLOR, 3.5_f32)
+        } else if hovered == Some((s, b)) {
+            (theme::ACCENT, 4.0_f32)
         } else if live {
             (WIRE_COLOR, 2.5_f32)
         } else {
             (WIRE_COLOR.gamma_multiply(0.55), 2.0_f32)
         };
-        // ? egui anti-aliases path strokes, so the Eco profile's static wire is smooth too.
-        painter.add(Shape::CubicBezier(
-            egui::epaint::CubicBezierShape::from_points_stroke(
-                curve,
-                false,
-                Color32::TRANSPARENT,
-                Stroke::new(width, color),
-            ),
-        ));
+        painter.add(curve_shape(curve, width, color));
         if cx.gfx.wire_particles && live {
             for t in motion::particle_positions(time, 3, 0.6) {
                 painter.circle_filled(motion::bezier_at(&curve, t), 2.6, Color32::WHITE);
             }
         }
     }
-    // The wire being pulled.
+    // The wire being pulled: red when letting go would remove a connection.
     if let Some(s) = cx.view.patch.wiring {
         if let (Some(&(_, from)), Some(p)) = (
             sources.iter().find(|(i, _)| *i == s),
@@ -331,14 +393,15 @@ fn draw_wires(ui: &mut Ui, cx: &Ctx<'_>, clip: Rect, sources: &[(u8, Pos2)], bus
         ) {
             let snap_to = nearest_bus(&cx.view.patch.bus_sockets, p);
             let end = snap_to.map_or(p, |(_, at)| at);
-            painter.add(Shape::CubicBezier(
-                egui::epaint::CubicBezierShape::from_points_stroke(
-                    motion::wire(from, end),
-                    false,
-                    Color32::TRANSPARENT,
-                    Stroke::new(2.5_f32, SELECTED_COLOR.gamma_multiply(0.8)),
-                ),
-            ));
+            let removes = snap_to.is_some_and(|(b, _)| {
+                cx.snap.strips[usize::from(s)].config.sends[usize::from(b)].enabled
+            });
+            let color = if removes {
+                theme::BAD
+            } else {
+                SELECTED_COLOR.gamma_multiply(0.8)
+            };
+            painter.add(curve_shape(motion::wire(from, end), 3.0, color));
         }
     }
 }
@@ -355,15 +418,21 @@ fn nearest_bus(buses: &[(u8, Pos2)], p: Pos2) -> Option<(u8, Pos2)> {
 // !SECTION: Wires
 
 // SECTION: Source cards
-fn source_column(ui: &mut Ui, cx: &mut Ctx<'_>, col_w: f32, sockets: &mut Vec<(u8, Pos2)>) {
+fn source_column(ui: &mut Ui, cx: &mut Ctx<'_>, card_w: f32, sockets: &mut Vec<(u8, Pos2)>) {
     let shown = cx.view.strips_shown;
     let orders: Vec<u8> = cx.snap.ui.strips.iter().map(|c| c.card_order).collect();
     let heights: Vec<f32> = (0..MAX_STRIPS)
         .map(|i| if i < shown { strip_h(cx, i) } else { 0.0 })
         .collect();
     let height = |i: usize| heights[i];
-    let order = motion::card_order(shown, &orders);
-    let held = cx.view.patch.held.filter(|&h| h < shown);
+    // ? A deleted strip has no card; its slot is left out of the order.
+    let mut order = motion::card_order(shown, &orders);
+    order.retain(|&i| !cx.strip_hidden(i));
+    let held = cx
+        .view
+        .patch
+        .held
+        .filter(|&h| h < shown && !cx.strip_hidden(h));
     let display = match held {
         Some(h) => motion::order_while_dragging(
             &order,
@@ -376,7 +445,7 @@ fn source_column(ui: &mut Ui, cx: &mut Ctx<'_>, col_w: f32, sockets: &mut Vec<(u
     };
     let tops = motion::slot_tops(&display, &height, GAP);
     let content_h = tops.last().map_or(0.0, |&(i, t)| t + heights[i] + GAP) + 32.0;
-    let (area, _) = ui.allocate_exact_size(vec2(col_w, content_h), Sense::hover());
+    let (area, _) = ui.allocate_exact_size(vec2(card_w + SOCKET_GUTTER, content_h), Sense::hover());
 
     // Move every card toward its slot.
     let dt = ui.input(|i| i.stable_dt);
@@ -411,7 +480,7 @@ fn source_column(ui: &mut Ui, cx: &mut Ctx<'_>, col_w: f32, sockets: &mut Vec<(u
     let mut dropped: Option<Vec<usize>> = None;
     for i in draw_order {
         let top = cx.view.patch.tops[i].pos;
-        let rect = Rect::from_min_size(area.min + vec2(0.0, top), vec2(col_w, heights[i]));
+        let rect = Rect::from_min_size(area.min + vec2(0.0, top), vec2(card_w, heights[i]));
         let outcome = strip_card(ui, cx, i, rect, held == Some(i), sockets);
         if outcome.dropped {
             dropped = Some(display.clone());
@@ -427,12 +496,12 @@ fn source_column(ui: &mut Ui, cx: &mut Ctx<'_>, col_w: f32, sockets: &mut Vec<(u
     }
 
     // "+" for another strip.
-    if shown < MAX_STRIPS {
+    if cx.can_add_strip() {
         let rect = Rect::from_min_size(pos2(area.min.x, area.max.y - 28.0), vec2(28.0, 24.0));
         let b = ui.put(rect, Button::new("+"));
         widgets::name(&b, WidgetType::Button, "Show another strip");
         if b.clicked() {
-            cx.view.strips_shown += 1;
+            cx.add_strip();
         }
     }
 }
@@ -456,20 +525,9 @@ fn bus_peak(cx: &Ctx<'_>, b: usize) -> f32 {
     })
 }
 
-fn level_color(db: f32) -> Color32 {
-    if db >= -1.0 {
-        Color32::from_rgb(230, 60, 50)
-    } else if db >= -12.0 {
-        Color32::from_rgb(235, 190, 50)
-    } else {
-        Color32::from_rgb(70, 200, 100)
-    }
-}
-
-/// Card background: the meter as a bar growing from the left edge.
-fn card_background(ui: &Ui, header: Rect, peak_db: f32, tilt: Option<f32>) {
+/// Card background: the level as tiles from the left edge, coloured by zone like the meters.
+fn card_background(ui: &Ui, header: Rect, peak_db: f32, base: Color32, tilt: Option<f32>) {
     let painter = ui.painter();
-    let base = Color32::from_gray(34);
     if let Some(angle) = tilt {
         let corners = [
             header.left_top(),
@@ -480,43 +538,58 @@ fn card_background(ui: &Ui, header: Rect, peak_db: f32, tilt: Option<f32>) {
         let turned = motion::rotate_around(header.center(), angle, corners);
         painter.add(Shape::convex_polygon(
             turned.to_vec(),
-            Color32::from_gray(48),
-            Stroke::new(1.0_f32, Color32::from_gray(120)),
+            theme::RAISED,
+            Stroke::new(1.0_f32, theme::TEXT_WEAK),
         ));
         return;
     }
-    painter.rect_filled(header, 6.0, base);
-    let fill = meter_fill(peak_db);
-    if fill > 0.0 {
-        let bar = Rect::from_min_size(header.min, vec2(header.width() * fill, header.height()));
-        painter.rect_filled(bar, 6.0, level_color(peak_db).gamma_multiply(0.28));
+    painter.rect_filled(header, CornerRadius::same(6), base);
+    let inner = header.shrink2(vec2(5.0, 3.0));
+    let tiles = (inner.width() / 7.0).floor().max(1.0) as usize;
+    let step = inner.width() / tiles as f32;
+    let level = db_to_pos(peak_db);
+    for t in 0..tiles {
+        let at = (t as f32 + 0.5) / tiles as f32;
+        if at > level {
+            break;
+        }
+        let x = inner.left() + t as f32 * step;
+        let tile = Rect::from_min_max(pos2(x, inner.top()), pos2(x + step - 1.5, inner.bottom()));
+        painter.rect_filled(
+            tile,
+            CornerRadius::ZERO,
+            theme::zone_color(pos_to_db(at)).gamma_multiply(0.22),
+        );
     }
 }
 
 fn kind_badge(src: &SourceEndpoint) -> (&'static str, Color32) {
     match src {
-        SourceEndpoint::Unassigned => ("–", Color32::from_gray(90)),
-        SourceEndpoint::HardwareInput { .. } => ("M", Color32::from_rgb(70, 140, 200)),
-        SourceEndpoint::DeviceLoopback { .. } => ("L", Color32::from_rgb(120, 110, 200)),
-        SourceEndpoint::ProcessLoopback { .. } => ("A", Color32::from_rgb(190, 120, 60)),
-        SourceEndpoint::VirtualInput { .. } => ("V", Color32::from_rgb(110, 170, 130)),
+        SourceEndpoint::Unassigned => ("None", Color32::from_gray(80)),
+        SourceEndpoint::HardwareInput { .. } => ("Mic", Color32::from_rgb(52, 112, 170)),
+        SourceEndpoint::DeviceLoopback { .. } => ("Loop", Color32::from_rgb(104, 94, 178)),
+        SourceEndpoint::ProcessLoopback { .. } => ("App", Color32::from_rgb(164, 100, 48)),
+        SourceEndpoint::VirtualInput { .. } => ("Virt", Color32::from_rgb(70, 134, 96)),
         SourceEndpoint::AndroidMic { .. } | SourceEndpoint::AndroidPlaybackCapture { .. } => {
-            ("P", Color32::from_rgb(70, 140, 200))
+            ("Phone", Color32::from_rgb(52, 112, 170))
         }
-        SourceEndpoint::LanIn(_) => ("N", Color32::from_rgb(60, 170, 170)),
+        SourceEndpoint::LanIn(_) => NET_BADGE,
     }
 }
 
-fn badge(ui: &mut Ui, text: &str, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-    ui.painter().circle_filled(rect.center(), 11.0, color);
+const NET_BADGE: (&str, Color32) = ("Net", Color32::from_rgb(36, 132, 132));
+
+fn badge(ui: &mut Ui, text: &str, color: Color32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 18.0), Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(9), color);
     ui.painter().text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
         text,
-        egui::FontId::proportional(12.0),
+        egui::FontId::proportional(10.5),
         Color32::WHITE,
     );
+    resp
 }
 
 fn socket(
@@ -532,10 +605,9 @@ fn socket(
     let fill = if lit || resp.hovered() || resp.dragged() {
         SELECTED_COLOR
     } else {
-        Color32::from_gray(150)
+        Color32::from_gray(160)
     };
-    ui.painter()
-        .circle_filled(at, SOCKET_R, Color32::from_gray(20));
+    ui.painter().circle_filled(at, SOCKET_R, theme::INSET);
     ui.painter()
         .circle_stroke(at, SOCKET_R, Stroke::new(2.0_f32, fill));
     resp
@@ -578,7 +650,10 @@ fn label_edit(
         None
     } else {
         let l = ui.add(
-            egui::Label::new(RichText::new(truncate(shown, 16)).strong()).sense(Sense::click()),
+            egui::Label::new(RichText::new(shown).strong())
+                .truncate()
+                .selectable(false)
+                .sense(Sense::click()),
         );
         widgets::name(&l, WidgetType::Button, format!("Name of {kind} {n}"));
         if l.double_clicked() {
@@ -588,12 +663,18 @@ fn label_edit(
     }
 }
 
-fn small_toggle(text: &str, on: Option<Color32>) -> Button<'_> {
-    let b = Button::new(RichText::new(text).size(12.0)).min_size(vec2(24.0, 20.0));
-    match on {
-        Some(c) => b.fill(c),
-        None => b,
-    }
+/// The width of a card's fader: what is left after the fixed parts, within reason.
+fn card_fader_w(card_w: f32) -> f32 {
+    (card_w - 284.0).clamp(54.0, 120.0)
+}
+
+fn word_toggle(ui: &mut Ui, text: &str, on: bool, color: Color32) -> egui::Response {
+    ui.add(toggle_button(text, on, color, vec2(38.0, 22.0)))
+}
+
+fn arrow_button(ui: &mut Ui, expanded: bool) -> egui::Response {
+    let arrow = if expanded { "⏶" } else { "⏷" };
+    ui.add(Button::new(RichText::new(arrow).size(12.0)).min_size(vec2(22.0, 22.0)))
 }
 
 fn strip_card(
@@ -612,10 +693,10 @@ fn strip_card(
 
     let tilt = (held && cx.gfx.card_spring_physics)
         .then(|| motion::tilt(ui.input(|i| i.pointer.velocity().x)));
-    card_background(ui, header, strip_peak(cx, i), tilt);
+    card_background(ui, header, strip_peak(cx, i), theme::STRIP_BG, tilt);
 
     // The header row.
-    let inner = header.shrink2(vec2(10.0, 0.0));
+    let inner = header.shrink2(vec2(8.0, 0.0));
     // ? `id_salt` matters: without it every card's row gets the same widget ids, so the drag
     // ? handles of different cards would be one widget to egui and a drag could not tell them apart.
     let mut row = ui.new_child(
@@ -637,11 +718,8 @@ fn strip_card(
     widgets::name(&handle, WidgetType::Button, format!("Move card strip {n}"));
     for dy in [-8.0_f32, 0.0, 8.0] {
         for dx in [-3.0_f32, 3.0] {
-            ui2.painter().circle_filled(
-                hrect.center() + vec2(dx, dy),
-                1.4,
-                Color32::from_gray(140),
-            );
+            ui2.painter()
+                .circle_filled(hrect.center() + vec2(dx, dy), 1.4, theme::TEXT_WEAK);
         }
     }
     if handle.drag_started() {
@@ -657,29 +735,29 @@ fn strip_card(
         outcome.dropped = true;
     }
 
-    let (letter, color) = kind_badge(&cfg.source);
-    badge(ui2, letter, color);
+    match network_name(cx.snap, i) {
+        Some(stream) => {
+            badge(ui2, NET_BADGE.0, NET_BADGE.1)
+                .on_hover_text(format!("Fed by the network stream {stream}"));
+        }
+        None => {
+            let (word, color) = kind_badge(&cfg.source);
+            badge(ui2, word, color);
+        }
+    }
 
     // Right-hand controls first, so the label gets whatever is left.
     ui2.with_layout(Layout::right_to_left(Align::Center), |ui| {
         ui.spacing_mut().item_spacing = vec2(5.0, 0.0);
-        ui.add_space(10.0);
-        let arrow = if expanded { "⏶" } else { "⏷" };
-        let e = ui.add(small_toggle(arrow, None));
+        let e = arrow_button(ui, expanded);
         widgets::name(&e, WidgetType::Button, format!("Expand card strip {n}"));
         if e.clicked() {
             cx.out
                 .edit_layout(cx.snap, |l| l.strips[i].expanded_in_cards = !expanded);
         }
-        let s = ui.add(small_toggle("S", cfg.solo.then_some(SOLO_COLOR)));
-        widgets::name(&s, WidgetType::Button, format!("Solo strip {n}"));
-        if s.clicked() {
-            cx.out.send(Command::StripSolo {
-                strip: i as u8,
-                solo: !cfg.solo,
-            });
-        }
-        let m = ui.add(small_toggle("M", cfg.mute.then_some(MUTE_COLOR)));
+        // ? This layout adds from the right edge inwards, so the order on screen (left to right)
+        // ? Mono, Solo, Mute is the order of adding Mute, Solo, Mono; it matches the Strips view.
+        let m = word_toggle(ui, "Mute", cfg.mute, theme::MUTE);
         widgets::name(&m, WidgetType::Button, format!("Mute strip {n}"));
         if m.clicked() {
             cx.out.send(Command::StripMute {
@@ -687,12 +765,26 @@ fn strip_card(
                 mute: !cfg.mute,
             });
         }
+        let s = word_toggle(ui, "Solo", cfg.solo, theme::SOLO);
+        widgets::name(&s, WidgetType::Button, format!("Solo strip {n}"));
+        if s.clicked() {
+            cx.out.send(Command::StripSolo {
+                strip: i as u8,
+                solo: !cfg.solo,
+            });
+        }
+        if let Some(mode) =
+            crate::strips::mono_button(ui, &format!("Mono strip {n}"), cfg.mode, vec2(38.0, 22.0))
+        {
+            cx.out.send(Command::StripMode {
+                strip: i as u8,
+                mode,
+            });
+        }
         let mut gain = cfg.gain_db;
-        ui.spacing_mut().slider_width = 84.0;
-        let f = ui.add(Slider::new(&mut gain, FADER_MIN_DB..=FADER_MAX_DB).show_value(false));
-        widgets::name(&f, WidgetType::Slider, format!("Fader strip {n}"));
-        f.on_hover_text(format!("{} dB", db_text(gain)));
-        if gain != cfg.gain_db {
+        let name = format!("Fader strip {n}");
+        let width = card_fader_w(rect.width());
+        if hslider(ui, &name, &mut gain, &GAIN, width, false).changed() {
             cx.out.send(Command::StripGain {
                 strip: i as u8,
                 gain_db: gain,
@@ -715,7 +807,7 @@ fn strip_card(
         });
     });
 
-    // The socket on the card's outer edge.
+    // The socket on the card's inner edge.
     let at = pos2(header.right(), header.center().y);
     let lit = cx.view.patch.wiring == Some(i as u8);
     let sock = socket(
@@ -732,17 +824,16 @@ fn strip_card(
         cx.view.patch.wiring = None;
         if let Some(p) = ui.input(|inp| inp.pointer.interact_pos()) {
             if let Some((b, _)) = nearest_bus(&cx.view.patch.bus_sockets, p) {
+                // Dropping on a bus it already feeds removes that connection.
                 let current = cfg.sends[usize::from(b)];
-                if !current.enabled {
-                    cx.out.send(Command::Route {
-                        strip: i as u8,
-                        bus: b,
-                        send: RouteSend {
-                            enabled: true,
-                            ..current
-                        },
-                    });
-                }
+                cx.out.send(Command::Route {
+                    strip: i as u8,
+                    bus: b,
+                    send: RouteSend {
+                        enabled: !current.enabled,
+                        ..current
+                    },
+                });
             }
         }
     }
@@ -757,8 +848,11 @@ fn strip_card(
 
 fn strip_drawer(ui: &mut Ui, cx: &mut Ctx<'_>, i: usize, body: Rect) {
     let n = i + 1;
-    ui.painter()
-        .rect_filled(body.shrink2(vec2(0.0, 2.0)), 6.0, Color32::from_gray(26));
+    ui.painter().rect_filled(
+        body.shrink2(vec2(0.0, 2.0)),
+        CornerRadius::same(6),
+        theme::INSET,
+    );
     let mut d = ui.new_child(
         UiBuilder::new()
             .id_salt(("patch-strip-drawer", i))
@@ -772,16 +866,27 @@ fn strip_drawer(ui: &mut Ui, cx: &mut Ctx<'_>, i: usize, body: Rect) {
     source_picker(ui, cx, i);
     link_line(ui, &cx.snap.strips[i].link);
 
-    for b in 0..cx.view.buses_shown {
+    let slider_w = (ui.available_width() - 76.0).clamp(140.0, 260.0);
+    for b in cx.visible_buses() {
         let send = cx.snap.strips[i].config.sends[b];
         ui.horizontal(|ui| {
             let mut on = send.enabled;
-            let c = ui.checkbox(&mut on, bus_name(cx.snap, b));
+            let c = ui
+                .allocate_ui_with_layout(
+                    vec2(64.0, 20.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_width(64.0);
+                        ui.checkbox(&mut on, bus_name(cx.snap, b))
+                    },
+                )
+                .inner;
             widgets::name(
                 &c,
                 WidgetType::Checkbox,
                 format!("Send strip {n} to bus {}", b + 1),
             );
+            c.clone().on_hover_text(bus_hint(cx.snap, cx.devices, b));
             if c.changed() {
                 cx.out.send(Command::Route {
                     strip: i as u8,
@@ -793,41 +898,84 @@ fn strip_drawer(ui: &mut Ui, cx: &mut Ctx<'_>, i: usize, body: Rect) {
                 });
             }
             let mut gain = send.gain_db;
-            ui.spacing_mut().slider_width = 150.0;
-            let g = ui.add_enabled(
-                send.enabled,
-                Slider::new(&mut gain, FADER_MIN_DB..=FADER_MAX_DB).suffix(" dB"),
-            );
-            widgets::name(
-                &g,
-                WidgetType::Slider,
-                format!("Send gain strip {n} bus {}", b + 1),
-            );
-            if g.changed() {
-                cx.out.send(Command::Route {
-                    strip: i as u8,
-                    bus: b as u8,
-                    send: RouteSend {
-                        gain_db: gain,
-                        ..send
-                    },
-                });
-            }
+            let name = format!("Send gain strip {n} bus {}", b + 1);
+            ui.add_enabled_ui(send.enabled, |ui| {
+                if hslider(ui, &name, &mut gain, &GAIN, slider_w, true).changed() {
+                    cx.out.send(Command::Route {
+                        strip: i as u8,
+                        bus: b as u8,
+                        send: RouteSend {
+                            gain_db: gain,
+                            ..send
+                        },
+                    });
+                }
+            });
         });
     }
-    ui.horizontal(|ui| {
-        ui.label("Pan");
-        let mut pan = cx.snap.strips[i].config.pan;
-        ui.spacing_mut().slider_width = 150.0;
-        let p = ui.add(Slider::new(&mut pan, -1.0..=1.0).show_value(false));
-        widgets::name(&p, WidgetType::Slider, format!("Pan strip {n}"));
-        if p.changed() {
-            cx.out.send(Command::StripPan {
-                strip: i as u8,
-                pan,
-            });
-        }
-    });
+    let cfg = cx.snap.strips[i].config;
+    let row = |ui: &mut Ui, caption: &str, name: &str, value: &mut f32, spec| {
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(64.0, 20.0), Sense::hover());
+            ui.painter().text(
+                rect.left_center(),
+                egui::Align2::LEFT_CENTER,
+                caption,
+                egui::FontId::proportional(12.0),
+                theme::TEXT_WEAK,
+            );
+            hslider(ui, name, value, spec, slider_w, true).changed()
+        })
+        .inner
+    };
+    let mut pan = cfg.pan;
+    if row(ui, "Pan", &format!("Pan strip {n}"), &mut pan, &PAN) {
+        cx.out.send(Command::StripPan {
+            strip: i as u8,
+            pan,
+        });
+    }
+    let mut depth = cfg.depth;
+    if row(
+        ui,
+        "Distance",
+        &format!("Distance strip {n}"),
+        &mut depth,
+        &DEPTH,
+    ) {
+        cx.out.send(Command::StripDepth {
+            strip: i as u8,
+            depth,
+        });
+    }
+    // ? The Voice and Modulation panels as plain sliders: a card has no room for a pad.
+    let mut fx = cfg.fx;
+    let mut changed = false;
+    changed |= row(
+        ui,
+        "Brightness",
+        &format!("Brightness strip {n}"),
+        &mut fx.bright,
+        &BRIGHT,
+    );
+    changed |= row(ui, "Echo", &format!("Echo strip {n}"), &mut fx.echo, &ECHO);
+    changed |= row(
+        ui,
+        "Mod across",
+        &format!("Mod across strip {n}"),
+        &mut fx.mod_rate,
+        &MOD_RATE,
+    );
+    changed |= row(
+        ui,
+        "Mod up",
+        &format!("Mod up strip {n}"),
+        &mut fx.mod_depth,
+        &MOD_DEPTH,
+    );
+    if changed {
+        cx.out.send(Command::StripFx { strip: i as u8, fx });
+    }
     inspector_button(
         ui,
         cx,
@@ -841,31 +989,41 @@ fn inspector_button(ui: &mut Ui, cx: &mut Ctx<'_>, t: Target, name: String) {
     let b = ui.add(Button::new("Inspector ⏵").selected(open));
     widgets::name(&b, WidgetType::Button, name);
     if b.clicked() {
-        cx.view.drawer = if open { None } else { Some(t) };
+        cx.toggle_drawer(t);
     }
 }
 // !SECTION: Source cards
 
 // SECTION: Bus cards
-fn bus_column(ui: &mut Ui, cx: &mut Ctx<'_>, col_w: f32, sockets: &mut Vec<(u8, Pos2)>) {
-    let shown = cx.view.buses_shown;
+fn bus_column(ui: &mut Ui, cx: &mut Ctx<'_>, card_w: f32, sockets: &mut Vec<(u8, Pos2)>) {
+    // ? A deleted bus has no card.
+    let visible = cx.visible_buses();
     let heights: Vec<f32> = (0..MAX_BUSES)
-        .map(|b| if b < shown { bus_h(cx, b) } else { 0.0 })
+        .map(|b| {
+            if visible.contains(&b) {
+                bus_h(cx, b)
+            } else {
+                0.0
+            }
+        })
         .collect();
-    let content_h: f32 = heights.iter().take(shown).map(|h| h + GAP).sum::<f32>() + 32.0;
-    let (area, _) = ui.allocate_exact_size(vec2(col_w, content_h), Sense::hover());
+    let content_h: f32 = visible.iter().map(|&b| heights[b] + GAP).sum::<f32>() + 32.0;
+    let (area, _) = ui.allocate_exact_size(vec2(card_w + SOCKET_GUTTER, content_h), Sense::hover());
+    // The cards start one gutter in: their sockets are on the left edge.
+    let left = area.min.x + SOCKET_GUTTER;
     let mut y = 0.0;
-    for (b, &h) in heights.iter().enumerate().take(shown) {
-        let rect = Rect::from_min_size(area.min + vec2(0.0, y), vec2(col_w, h));
+    for &b in &visible {
+        let h = heights[b];
+        let rect = Rect::from_min_size(pos2(left, area.min.y + y), vec2(card_w, h));
         bus_card(ui, cx, b, rect, sockets);
         y += h + GAP;
     }
-    if shown < MAX_BUSES {
-        let rect = Rect::from_min_size(pos2(area.min.x, area.max.y - 28.0), vec2(28.0, 24.0));
+    if cx.can_add_bus() {
+        let rect = Rect::from_min_size(pos2(left, area.max.y - 28.0), vec2(28.0, 24.0));
         let b = ui.put(rect, Button::new("+"));
         widgets::name(&b, WidgetType::Button, "Show another bus");
         if b.clicked() {
-            cx.view.buses_shown += 1;
+            cx.add_bus();
         }
     }
 }
@@ -875,9 +1033,9 @@ fn bus_card(ui: &mut Ui, cx: &mut Ctx<'_>, b: usize, rect: Rect, sockets: &mut V
     let cfg = cx.snap.buses[b].config;
     let expanded = cx.snap.ui.buses[b].expanded_in_cards;
     let header = Rect::from_min_size(rect.min, vec2(rect.width(), CARD_H));
-    card_background(ui, header, bus_peak(cx, b), None);
+    card_background(ui, header, bus_peak(cx, b), theme::BUS_BG, None);
 
-    let inner = header.shrink2(vec2(10.0, 0.0));
+    let inner = header.shrink2(vec2(8.0, 0.0));
     // ? `id_salt` per card: see `strip_card`.
     let mut row = ui.new_child(
         UiBuilder::new()
@@ -889,17 +1047,36 @@ fn bus_card(ui: &mut Ui, cx: &mut Ctx<'_>, b: usize, rect: Rect, sockets: &mut V
     row.spacing_mut().button_padding = vec2(3.0, 1.0);
     let ui2 = &mut row;
     ui2.add_space(8.0);
-    badge(ui2, &bus_name(cx.snap, b), Color32::from_rgb(70, 110, 160));
+    badge(ui2, &bus_name(cx.snap, b), Color32::from_rgb(88, 88, 150))
+        .on_hover_text(bus_hint(cx.snap, cx.devices, b));
+    let streams = bus_sends(cx.snap, b);
+    if !streams.is_empty() {
+        let color = if worst(&streams) == Tone::Bad {
+            theme::RECORD
+        } else {
+            NET_BADGE.1
+        };
+        let net = badge(ui2, NET_BADGE.0, color);
+        widgets::name(
+            &net,
+            WidgetType::Label,
+            format!("Bus {n} is sent over the network"),
+        );
+        let states: Vec<String> = streams
+            .iter()
+            .map(|(name, s)| format!("{name}: {}", s.text))
+            .collect();
+        net.on_hover_text(format!("Sent over the network\n{}", states.join("\n")));
+    }
     ui2.with_layout(Layout::right_to_left(Align::Center), |ui| {
         ui.spacing_mut().item_spacing = vec2(5.0, 0.0);
-        let arrow = if expanded { "⏶" } else { "⏷" };
-        let e = ui.add(small_toggle(arrow, None));
+        let e = arrow_button(ui, expanded);
         widgets::name(&e, WidgetType::Button, format!("Expand card bus {n}"));
         if e.clicked() {
             cx.out
                 .edit_layout(cx.snap, |l| l.buses[b].expanded_in_cards = !expanded);
         }
-        let m = ui.add(small_toggle("M", cfg.mute.then_some(MUTE_COLOR)));
+        let m = word_toggle(ui, "Mute", cfg.mute, theme::MUTE);
         widgets::name(&m, WidgetType::Button, format!("Mute bus {n}"));
         if m.clicked() {
             cx.out.send(Command::BusMute {
@@ -907,12 +1084,15 @@ fn bus_card(ui: &mut Ui, cx: &mut Ctx<'_>, b: usize, rect: Rect, sockets: &mut V
                 mute: !cfg.mute,
             });
         }
+        if let Some(mode) =
+            crate::strips::mono_button(ui, &format!("Mono bus {n}"), cfg.mode, vec2(38.0, 22.0))
+        {
+            cx.out.send(Command::BusMode { bus: b as u8, mode });
+        }
         let mut gain = cfg.gain_db;
-        ui.spacing_mut().slider_width = 84.0;
-        let f = ui.add(Slider::new(&mut gain, FADER_MIN_DB..=FADER_MAX_DB).show_value(false));
-        widgets::name(&f, WidgetType::Slider, format!("Fader bus {n}"));
-        f.on_hover_text(format!("{} dB", db_text(gain)));
-        if gain != cfg.gain_db {
+        let name = format!("Fader bus {n}");
+        let width = card_fader_w(rect.width());
+        if hslider(ui, &name, &mut gain, &GAIN, width, false).changed() {
             cx.out.send(Command::BusGain {
                 bus: b as u8,
                 gain_db: gain,
@@ -942,8 +1122,11 @@ fn bus_card(ui: &mut Ui, cx: &mut Ctx<'_>, b: usize, rect: Rect, sockets: &mut V
 
     if expanded {
         let body = Rect::from_min_max(pos2(rect.min.x, header.max.y), rect.max);
-        ui.painter()
-            .rect_filled(body.shrink2(vec2(0.0, 2.0)), 6.0, Color32::from_gray(26));
+        ui.painter().rect_filled(
+            body.shrink2(vec2(0.0, 2.0)),
+            CornerRadius::same(6),
+            theme::INSET,
+        );
         let mut d = ui.new_child(
             UiBuilder::new()
                 .id_salt(("patch-bus-drawer", b))

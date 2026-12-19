@@ -5,7 +5,7 @@
 
 use app_core::ControlApi;
 use app_core::ipc::RemoteControl;
-use app_core::types::{Command, LinkState, ProbeRequest};
+use app_core::types::{Command, IncomingStream, LinkState, OutgoingStream, ProbeRequest};
 use audio_types::{
     FixedStr, LanRxConfig, LanTxConfig, NetworkBufferPreset, RouteSend, SinkEndpoint,
     SourceEndpoint,
@@ -89,15 +89,18 @@ fn send_mic_to(this: &RemoteControl, s: u8, b: u8, peer_port: u16, name: &str) {
             source: mic("mock-in-1"),
             channels: 2,
         },
-        Command::BusSink {
-            bus: b,
-            sink: SinkEndpoint::LanOut(LanTxConfig {
-                peer_ipv4: [127, 0, 0, 1],
-                port: peer_port,
-                stream_name: FixedStr::from_str_trunc(name),
-                ..LanTxConfig::default()
+        Command::SetOutgoing {
+            index: 0,
+            stream: Some(OutgoingStream {
+                enabled: true,
+                bus: b,
+                config: LanTxConfig {
+                    peer_ipv4: [127, 0, 0, 1],
+                    port: peer_port,
+                    stream_name: FixedStr::from_str_trunc(name),
+                    ..LanTxConfig::default()
+                },
             }),
-            channels: 2,
         },
     ] {
         this.command(c)
@@ -114,15 +117,19 @@ fn play_from_lan(this: &RemoteControl, s: u8, b: u8, name: &str) {
             sink: speakers("mock-out-1"),
             channels: 2,
         },
-        Command::StripSource {
-            strip: s,
-            source: SourceEndpoint::LanIn(LanRxConfig {
-                source_ipv4: [127, 0, 0, 1],
-                stream_name: FixedStr::from_str_trunc(name),
-                buffer: NetworkBufferPreset::Fast,
-                adaptive: false,
+        Command::SetIncoming {
+            index: 0,
+            stream: Some(IncomingStream {
+                enabled: true,
+                config: LanRxConfig {
+                    source_ipv4: [127, 0, 0, 1],
+                    stream_name: FixedStr::from_str_trunc(name),
+                    buffer: NetworkBufferPreset::Fast,
+                    adaptive: false,
+                },
+                strip: s,
+                channels: 2,
             }),
-            channels: 2,
         },
     ] {
         this.command(c)
@@ -379,7 +386,7 @@ fn two_daemons_stream_to_each_other_in_both_directions() {
         assert!(m.engine.output_overruns <= bound, "{who}: {:?}", m.engine);
 
         let s = ctl.snapshot().unwrap();
-        let sent = s.buses[usize::from(strip == 0)].tx.expect("sender stats");
+        let sent = s.outgoing[0].tx.expect("sender stats");
         assert!(sent.packets > 300, "{who} sent {} packets", sent.packets);
         assert_eq!(sent.send_errors, 0);
     }

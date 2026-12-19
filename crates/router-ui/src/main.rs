@@ -40,7 +40,7 @@ fn main() -> ExitCode {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("ReTAE")
-            .with_inner_size([1100.0, 680.0])
+            .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([320.0, 420.0]),
         ..Default::default()
     };

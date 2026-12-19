@@ -2,9 +2,9 @@
 
 use app_core::ControlApi;
 use app_core::ipc::RemoteControl;
-use app_core::types::Command;
+use app_core::types::{Command, IncomingStream, OutgoingStream};
 use app_core::{ControlResult, paths};
-use audio_types::{FixedStr, SourceEndpoint};
+use audio_types::{FixedStr, LanRxConfig, LanTxConfig, SourceEndpoint};
 use routerd::{Daemon, Options};
 use std::path::PathBuf;
 
@@ -32,6 +32,8 @@ fn start(tag: &str, dir: &TempDir) -> (Daemon, String) {
         rx_port: 0,
         instance: Some(instance.clone()),
         config_dir: dir.0.clone(),
+        // Never the real default (`~/Music`): one test records.
+        recordings_dir: dir.0.join("recordings"),
         ..Options::default()
     })
     .unwrap();
@@ -123,6 +125,120 @@ fn status_shows_what_is_assigned_and_route_changes_a_send() {
     assert_eq!(code, 0, "{err}");
     let send = remote.snapshot().unwrap().strips[2].config.sends[1];
     assert!(!send.enabled && send.pre_fader && send.gain_db == -6.0);
+}
+
+#[test]
+fn status_lists_the_stream_tables() {
+    let dir = TempDir::new("streams");
+    let (daemon, inst) = start("streams", &dir);
+    let remote = RemoteControl::connect(daemon.ipc_name()).unwrap();
+    remote
+        .command(Command::SetIncoming {
+            index: 2,
+            stream: Some(IncomingStream {
+                enabled: true,
+                config: LanRxConfig {
+                    source_ipv4: [127, 0, 0, 1],
+                    stream_name: FixedStr::from_str_trunc("FromPC"),
+                    ..LanRxConfig::default()
+                },
+                strip: 4,
+                channels: 2,
+            }),
+        })
+        .unwrap();
+    remote
+        .command(Command::SetOutgoing {
+            index: 0,
+            stream: Some(OutgoingStream {
+                enabled: false,
+                bus: 1,
+                config: LanTxConfig {
+                    stream_name: FixedStr::from_str_trunc("ToPC"),
+                    ..LanTxConfig::default()
+                },
+            }),
+        })
+        .unwrap();
+
+    let (code, out, err) = cli(&inst, "status");
+    assert_eq!(code, 0, "{err}");
+    let line = |needle: &str| {
+        out.lines()
+            .find(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("no line with {needle:?}:\n{out}"))
+    };
+    // The strip it feeds is listed under the inputs, though it has no source of its own.
+    assert!(line("incoming stream 3").contains("running"), "{out}");
+    let row = line("FromPC");
+    assert!(
+        row.contains("from 127.0.0.1") && row.contains("-> strip 4") && row.ends_with("running"),
+        "{row}"
+    );
+    let row = line("ToPC");
+    assert!(
+        row.contains("bus 1") && row.contains("127.0.0.1:6980") && row.ends_with("off"),
+        "{row}"
+    );
+}
+
+#[test]
+fn status_lists_a_bus_that_only_feeds_the_network_or_a_recording() {
+    let dir = TempDir::new("send-bus");
+    let (daemon, inst) = start("send-bus", &dir);
+    let remote = RemoteControl::connect(daemon.ipc_name()).unwrap();
+    let row = |bus, enabled| OutgoingStream {
+        enabled,
+        bus,
+        // Nobody listens on this loopback port: sending to it is harmless.
+        config: LanTxConfig {
+            peer_ipv4: [127, 0, 0, 1],
+            port: 9,
+            stream_name: FixedStr::from_str_trunc("Send"),
+            ..LanTxConfig::default()
+        },
+    };
+    for (index, bus, enabled) in [(0, 1, true), (3, 1, true), (4, 2, false)] {
+        remote
+            .command(Command::SetOutgoing {
+                index,
+                stream: Some(row(bus, enabled)),
+            })
+            .unwrap();
+    }
+    remote
+        .command(Command::BusMute { bus: 1, mute: true })
+        .unwrap();
+    remote
+        .command(Command::BusRecord {
+            bus: 3,
+            enabled: true,
+        })
+        .unwrap();
+
+    let (code, out, err) = cli(&inst, "status");
+    assert_eq!(code, 0, "{err}");
+    let outputs: Vec<&str> = out
+        .lines()
+        .skip_while(|l| *l != "outputs")
+        .skip(1)
+        .take_while(|l| !l.is_empty())
+        .collect();
+    // Bus 1 (two rows) and bus 3 (recording). Bus 2's only row is off.
+    assert_eq!(outputs.len(), 2, "{out}");
+    let send = outputs[0];
+    assert!(
+        send.trim_start().starts_with("1 ")
+            && send.contains("outgoing stream 1, 4")
+            && send.contains("running")
+            && send.ends_with("MUTE"),
+        "{send}"
+    );
+    let recording = outputs[1];
+    assert!(
+        recording.trim_start().starts_with("3 ") && recording.ends_with("REC"),
+        "{recording}"
+    );
 }
 
 #[test]

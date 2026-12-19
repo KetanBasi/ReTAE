@@ -13,10 +13,14 @@ use core::sync::atomic::Ordering;
 use rtrb::Producer;
 
 pub(crate) struct Bus {
+    /// Width of the bus: the device output's while one is attached, else the widest tap's
+    /// (see `set_width`), else whatever it was last.
     pub channels: usize,
     /// Index into `EnginePorts::outputs`; `None` = no device/stream attached.
     pub output_slot: Option<usize>,
     pub mute: bool,
+    /// The Mono button.
+    pub mode: crate::dsp::ModeSwitch,
     pub gain_db: f32,
     /// Fader and mute folded into one smoothed linear gain.
     level: Ramp,
@@ -33,6 +37,7 @@ impl Bus {
             channels: 2,
             output_slot: None,
             mute: false,
+            mode: crate::dsp::ModeSwitch::new(),
             gain_db: 0.0,
             level: Ramp::new(1.0),
             eq: EqChain::new(),
@@ -62,8 +67,21 @@ impl Bus {
         self.output_slot = None;
     }
 
+    /// Follow the width of the taps (only used while no device output is attached).
+    pub fn set_width(&mut self, channels: usize) {
+        if channels != self.channels {
+            self.eq.clear_channels_from(self.channels);
+            self.channels = channels;
+        }
+    }
+
     /// Nothing is routed here: let the meters fall to the floor.
     pub fn idle(&mut self, k: &BlockConsts, meter_out: &MeterAtomics) {
+        // !! Nobody hears an idle bus, so gain and mute apply at once. Otherwise a muted bus
+        // !! that gets its first tap would still be ramping down from its old level, and that
+        // !! audio would go out on the network.
+        self.level.snap();
+        self.eq.settle();
         self.meter.measure_silence(meter_out, &k.meter);
     }
 
@@ -92,6 +110,8 @@ impl Bus {
             self.fresh = false;
         }
         let n = self.channels;
+        // The Mono button, before the fader so the meter shows what goes out.
+        self.mode.process(acc, n, frames);
         let (g0, g1) = self.level.advance(k.smooth);
         for row in acc.iter_mut().take(n) {
             apply_gain_ramp(&mut row[..frames], g0, g1);

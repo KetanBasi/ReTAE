@@ -2,6 +2,7 @@
 //! contract stays UI-agnostic. They are saved in the profile and carried over IPC so every UI
 //! attached to the same daemon shows the same layout.
 
+use crate::eq_presets::EqPresets;
 use audio_types::{MAX_BUSES, MAX_STRIPS};
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +20,8 @@ pub enum LayoutMode {
     ConsoleStrips,
     Matrix,
     PatchbayCards,
+    /// The tables of incoming and outgoing network streams.
+    Network,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +82,45 @@ pub struct ChannelViewState {
     pub collapsed_in_strips: bool,
     pub expanded_in_cards: bool,
     pub card_order: u8,
+    /// Deleted from the views. Only ever set on a column that has nothing attached (and was reset
+    /// when it was hidden), so "adding one back" brings a fresh column.
+    #[serde(default)]
+    pub hidden: bool,
+    /// Which IntelliPan panel the strip shows. Only a view: all three always act.
+    #[serde(default)]
+    pub panel: PadPanel,
+}
+
+/// The three IntelliPan panels, in VoiceMeeter's order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PadPanel {
+    /// "POSITION", the 3D panel: pan (left/right) and distance (up).
+    #[default]
+    Position,
+    /// "VOICE", the colour panel: brightness (left/right) and echo (up).
+    Voice,
+    /// "MODULATION", the fx panel: chorus speed (left/right) and amount (up).
+    Modulation,
+}
+
+impl PadPanel {
+    pub const ALL: [Self; 3] = [Self::Position, Self::Voice, Self::Modulation];
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Position => Self::Voice,
+            Self::Voice => Self::Modulation,
+            Self::Modulation => Self::Position,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Position => "POSITION",
+            Self::Voice => "VOICE",
+            Self::Modulation => "MODULATION",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -89,6 +131,9 @@ pub struct UiLayout {
     pub graphics: Option<GraphicsSettings>,
     pub strips: [ChannelViewState; MAX_STRIPS],
     pub buses: [ChannelViewState; MAX_BUSES],
+    /// Equaliser presets somebody saved (the built-in ones are constants).
+    #[serde(default)]
+    pub eq_presets: EqPresets,
 }
 
 impl UiLayout {
@@ -106,6 +151,7 @@ impl UiLayout {
     /// Fix values a hand-edited profile or a misbehaving client could put in.
     pub fn sanitized(mut self) -> Self {
         self.graphics = self.graphics.map(GraphicsSettings::sanitized);
+        self.eq_presets = std::mem::take(&mut self.eq_presets).sanitized();
         self
     }
 }

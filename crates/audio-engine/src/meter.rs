@@ -4,8 +4,8 @@
 //!   per-block peak, the UI would usually miss short peaks. So the *engine* holds each
 //!   peak and lets it fall at `PEAK_FALL_DB_PER_S`; the UI just reads the latest value.
 //! * `peak_db` / `rms_db` use the contract's floor of -120 dB for silence.
-//! * `clipping` is **sticky**: the engine only ever sets it. The UI clears it
-//!   (`swap(false)`) when it has shown the indicator.
+//! * `clipping` is **sticky**: the engine only ever sets it. The control plane clears it
+//!   (`swap(false)`) as `ControlApi::meters` reads it, so a UI holds its own indicator.
 
 use crate::dsp::Planar;
 use crate::dsp::util::{

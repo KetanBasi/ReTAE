@@ -208,6 +208,57 @@ impl CompState {
 }
 // !SECTION: Compressor
 
+// SECTION: Limiter
+/// How fast the limiter lets go after a peak (time constant, ms).
+pub const LIMITER_RELEASE_MS: f32 = 60.0;
+
+/// A peak limiter with instant attack: no sample leaves louder than the limit.
+// ? Unlike the gate and the compressor this one decides per *sample*, not per control step,
+// ? because "never louder than the line" cannot be promised with a 16-sample decision. It stays
+// ? cheap: a sample under the line costs one compare, and the division only happens on a peak.
+#[derive(Clone, Copy, Debug)]
+pub struct LimiterState {
+    gain: f32,
+}
+
+impl Default for LimiterState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LimiterState {
+    pub const fn new() -> Self {
+        Self { gain: 1.0 }
+    }
+
+    /// Current gain (1 = not limiting).
+    pub fn gain(&self) -> f32 {
+        self.gain
+    }
+
+    pub fn process(&mut self, limit_lin: f32, buf: &mut Planar, channels: usize, frames: usize) {
+        let release = pole_coeff(LIMITER_RELEASE_MS, 1.0);
+        for i in 0..frames {
+            let mut p = 0.0_f32;
+            for row in buf.iter().take(channels) {
+                p = p.max(row[i].abs());
+            }
+            // The highest gain this sample may have.
+            let allowed = if p > limit_lin { limit_lin / p } else { 1.0 };
+            self.gain = if self.gain > allowed {
+                allowed
+            } else {
+                (self.gain + (1.0 - self.gain) * release).min(allowed)
+            };
+            for row in buf.iter_mut().take(channels) {
+                row[i] *= self.gain;
+            }
+        }
+    }
+}
+// !SECTION: Limiter
+
 #[cfg(test)]
 mod tests {
     use super::super::util::lin_to_db;
@@ -496,4 +547,54 @@ mod tests {
         feed(&mut g, &p, -80.0, 60.0, &mut t);
         assert_eq!(g.gain_db(), -GATE_RANGE_DB);
     }
+
+    // SECTION: Limiter tests
+    #[test]
+    fn the_limiter_never_lets_a_sample_past_its_ceiling() {
+        let ceiling = db_to_lin(-8.0);
+        let mut l = LimiterState::new();
+        // Loud, then a sudden burst 20 dB over the ceiling, then loud again.
+        for (blk, amp) in [(0, 0.9), (1, 0.9), (2, 4.0), (3, 0.9), (4, 0.05)] {
+            let mut b = sine(amp, 997.0, blk * ENGINE_BLOCK_FRAMES);
+            l.process(ceiling, &mut b, 2, ENGINE_BLOCK_FRAMES);
+            let p = peak(&b, 2, 0, ENGINE_BLOCK_FRAMES);
+            assert!(
+                p <= ceiling * 1.000_01,
+                "block {blk}: peak {p} over {ceiling}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_signal_under_the_ceiling_passes_unchanged() {
+        let mut l = LimiterState::new();
+        let want = sine(0.1, 440.0, 0);
+        let mut got = want;
+        l.process(db_to_lin(-6.0), &mut got, 2, ENGINE_BLOCK_FRAMES);
+        assert_eq!(got, want);
+        assert_eq!(l.gain(), 1.0);
+    }
+
+    #[test]
+    fn the_limiter_lets_go_after_about_its_release_time() {
+        let ceiling = db_to_lin(-12.0);
+        let mut l = LimiterState::new();
+        let mut b = square(1.0, 2, 0);
+        l.process(ceiling, &mut b, 2, ENGINE_BLOCK_FRAMES);
+        assert!(l.gain() < 0.3, "{}", l.gain());
+        // Quiet input: the gain climbs back toward 1 with a 60 ms time constant, so after
+        // 60 ms it has recovered 1 - 1/e of the way.
+        let start = l.gain();
+        for blk in 0..blocks_for(LIMITER_RELEASE_MS) {
+            let mut q = square(0.01, 2, blk * ENGINE_BLOCK_FRAMES);
+            l.process(ceiling, &mut q, 2, ENGINE_BLOCK_FRAMES);
+        }
+        let want = start + (1.0 - start) * (1.0 - (-1.0_f32).exp());
+        assert!(
+            (l.gain() - want).abs() < 0.06,
+            "gain {} want about {want}",
+            l.gain()
+        );
+    }
+    // !SECTION: Limiter tests
 }

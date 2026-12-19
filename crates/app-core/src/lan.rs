@@ -970,6 +970,16 @@ mod tests {
         fn probe(&self, _: crate::types::ProbeRequest) -> ControlResult<crate::types::ProbeReport> {
             Ok(crate::types::ProbeReport::default())
         }
+        fn spectrum(
+            &self,
+            source: audio_types::AnalyzerSource,
+        ) -> ControlResult<crate::types::Spectrum> {
+            Ok(crate::types::Spectrum {
+                source,
+                bins_db: vec![-1.0; crate::types::SPECTRUM_BINS],
+                band_gain_db: [0.0; audio_types::EQ_BANDS],
+            })
+        }
     }
 
     struct Rig {
@@ -1128,6 +1138,10 @@ mod tests {
             Err(ControlError::Invalid("only gains in this fake".into()))
         );
         assert!(remote.devices().unwrap().is_empty());
+        let source = audio_types::AnalyzerSource::Strip(audio_types::StripId(2));
+        let spectrum = remote.spectrum(source).unwrap();
+        assert_eq!(spectrum.source, source);
+        assert_eq!(spectrum.bins_db.len(), crate::types::SPECTRUM_BINS);
 
         // A second, never-paired controller is still refused.
         let stranger = Identity::generate().unwrap();

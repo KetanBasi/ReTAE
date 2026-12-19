@@ -8,7 +8,8 @@ use audio_engine::{
     EngineHandles, InputPort, MixerEngine, OutputPort, RecorderPort, create_engine,
 };
 use audio_types::{
-    BusId, ENGINE_BLOCK_FRAMES, ENGINE_SAMPLE_RATE, EngineCommand, RouteSend, StripId, Telemetry,
+    BusId, ENGINE_BLOCK_FRAMES, ENGINE_SAMPLE_RATE, EQ_BANDS, EngineCommand, EqBand, EqKind,
+    RouteSend, StripDsp, StripId, Telemetry, default_eq,
 };
 
 // * With the checking allocator installed, any alloc/free inside `process_block` aborts the
@@ -61,6 +62,11 @@ impl Rig {
 
     pub fn tel(&self) -> &Telemetry {
         &self.h.telemetry
+    }
+
+    /// Absolute frame number the next generated block starts at.
+    pub fn frames(&self) -> usize {
+        self.t
     }
 
     /// Queue a command (applied at the start of the next block).
@@ -216,6 +222,71 @@ impl Rig {
         self.run_many(blocks, bus, &[(strip, &sig)])
     }
 }
+
+// SECTION: DSP commands
+/// Everything in `dsp` as the commands the control plane would send.
+pub fn dsp_commands(strip: u8, dsp: &StripDsp) -> Vec<EngineCommand> {
+    let strip = StripId(strip);
+    let mut v = vec![
+        EngineCommand::SetStripGate {
+            strip,
+            gate: dsp.gate,
+        },
+        EngineCommand::SetStripComp {
+            strip,
+            comp: dsp.comp,
+        },
+        EngineCommand::SetStripLimit {
+            strip,
+            limit_db: dsp.limit_db,
+        },
+    ];
+    // ? Only the 12-band `eq` is sent: the engine has no idea of the tone knobs. The control
+    // ? plane merges them into the bands with `effective_eq` first.
+    v.extend(
+        (0_u8..)
+            .zip(dsp.eq)
+            .map(|(band, params)| EngineCommand::SetStripEqBand {
+                strip,
+                band,
+                params,
+            }),
+    );
+    v
+}
+
+pub fn bus_eq_commands(bus: u8, eq: &[EqBand; EQ_BANDS]) -> Vec<EngineCommand> {
+    (0_u8..)
+        .zip(*eq)
+        .map(|(band, params)| EngineCommand::SetBusEqBand {
+            bus: BusId(bus),
+            band,
+            params,
+        })
+        .collect()
+}
+
+/// An enabled static band; `slot` only chooses the other defaults.
+pub fn band(slot: usize, kind: EqKind, freq_hz: f32, gain_db: f32, q: f32) -> EqBand {
+    EqBand {
+        enabled: true,
+        kind,
+        freq_hz,
+        gain_db,
+        q,
+        ..EqBand::default_for(slot)
+    }
+}
+
+/// The classic three bands (low shelf, bell, high shelf) in slots 0..3.
+pub fn three_bands(low: (f32, f32), mid: (f32, f32), high: (f32, f32)) -> [EqBand; EQ_BANDS] {
+    let mut eq = default_eq();
+    eq[0] = band(0, EqKind::LowShelf, low.0, low.1, 0.707);
+    eq[1] = band(1, EqKind::Bell, mid.0, mid.1, 1.2);
+    eq[2] = band(2, EqKind::HighShelf, high.0, high.1, 0.707);
+    eq
+}
+// !SECTION: DSP commands
 
 /// Number of blocks after which every 5 ms smoother has settled exactly (> 20 time constants).
 pub const SETTLE: usize = 40;

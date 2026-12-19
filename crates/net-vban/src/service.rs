@@ -348,9 +348,10 @@ pub fn parse_ping0(payload: &[u8]) -> PeerInfo {
 
 // SECTION: VBAN-TEXT
 /// The remote-control subset (PLAN.md §4.1, NOTES N7): `Strip[i].Gain/Mute/Solo/Pan_x`,
-/// `Strip[i].A1..A5/B1..B3` (routing) and `Bus[i].Gain/Mute`.
-// ? VoiceMeeter's hardware outputs A1..A5 are `Bus[0..5]` and its virtual outputs B1..B3 are
-// ? `Bus[5..8]`; we use the same numbering, so `Strip[2].B1=1` sends strip 2 to our bus 5.
+/// `Strip[i].A1..A5` (routing) and `Bus[i].Gain/Mute`.
+// ? VoiceMeeter's hardware outputs A1..A5 are `Bus[0..5]`, and we use the same numbering.
+// ? Its virtual outputs B1..B3 are NOT mapped: "B" is reserved for our own built-in virtual
+// ? devices (NOTES U18, TODO), so `Strip[2].B1=1` is an unknown command, ignored and counted.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TextCommand {
     StripGain {
@@ -370,7 +371,7 @@ pub enum TextCommand {
         index: u8,
         pan_x: f32,
     },
-    /// `bus` is 0..8: A1..A5, then B1..B3.
+    /// `bus` is 0..5: A1..A5.
     StripRoute {
         index: u8,
         bus: u8,
@@ -386,7 +387,7 @@ pub enum TextCommand {
     },
 }
 
-/// `A1`..`A5`, `B1`..`B3` to a bus number (VoiceMeeter Potato layout).
+/// `A1`..`A5` to a bus number (VoiceMeeter Potato layout). `B1`..`B3` are not ours to map.
 fn route_bus(name: &str) -> Option<u8> {
     match name {
         "a1" => Some(0),
@@ -394,19 +395,12 @@ fn route_bus(name: &str) -> Option<u8> {
         "a3" => Some(2),
         "a4" => Some(3),
         "a5" => Some(4),
-        "b1" => Some(5),
-        "b2" => Some(6),
-        "b3" => Some(7),
         _ => None,
     }
 }
 
 fn route_name(bus: u8) -> Option<String> {
-    match bus {
-        0..=4 => Some(format!("A{}", bus + 1)),
-        5..=7 => Some(format!("B{}", bus - 4)),
-        _ => None,
-    }
+    (bus <= 4).then(|| format!("A{}", bus + 1))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -506,7 +500,7 @@ impl TextCommand {
             Self::StripMute { index, muted } => format!("Strip[{index}].Mute={};", u8::from(muted)),
             Self::StripSolo { index, solo } => format!("Strip[{index}].Solo={};", u8::from(solo)),
             Self::StripPan { index, pan_x } => format!("Strip[{index}].Pan_x={pan_x};"),
-            // ? A bus beyond B3 has no VoiceMeeter name: an empty string, which `send_text` refuses.
+            // ? A bus beyond A5 has no VoiceMeeter name: an empty string, which `send_text` refuses.
             Self::StripRoute { index, bus, on } => route_name(bus)
                 .map(|n| format!("Strip[{index}].{n}={};", u8::from(on)))
                 .unwrap_or_default(),
@@ -1246,16 +1240,6 @@ mod tests {
                 bus: 4,
                 on: false,
             },
-            TextCommand::StripRoute {
-                index: 7,
-                bus: 5,
-                on: true,
-            },
-            TextCommand::StripRoute {
-                index: 7,
-                bus: 7,
-                on: false,
-            },
         ] {
             assert_eq!(ok(&cmd.to_text()), [cmd], "{}", cmd.to_text());
         }
@@ -1268,7 +1252,7 @@ mod tests {
     #[test]
     fn solo_pan_and_routing_parse_like_voicemeeter_writes_them() {
         assert_eq!(
-            ok("Strip[1].Solo=1; Strip[2].Pan_x=0.3; Strip[3].A1=1; Strip[3].B2=0; strip[0].b3=on"),
+            ok("Strip[1].Solo=1; Strip[2].Pan_x=0.3; Strip[3].A1=1; Strip[3].A5=0; strip[0].a2=on"),
             [
                 TextCommand::StripSolo {
                     index: 1,
@@ -1285,12 +1269,12 @@ mod tests {
                 },
                 TextCommand::StripRoute {
                     index: 3,
-                    bus: 6,
+                    bus: 4,
                     on: false
                 },
                 TextCommand::StripRoute {
                     index: 0,
-                    bus: 7,
+                    bus: 1,
                     on: true
                 },
             ]
@@ -1315,6 +1299,26 @@ mod tests {
                 Err(TextError::BadValue),
                 Err(TextError::Unknown),
                 Err(TextError::BadValue),
+            ]
+        );
+    }
+
+    #[test]
+    fn voicemeeters_virtual_outputs_b1_to_b3_are_not_mapped_to_our_buses() {
+        // ? "B" is reserved for our own built-in virtual devices (NOTES U18).
+        let all: Vec<_> =
+            parse_commands("Strip[0].B1=1; Strip[0].B2=1; Strip[0].b3=1; Strip[0].A1=1").collect();
+        assert_eq!(
+            all,
+            [
+                Err(TextError::Unknown),
+                Err(TextError::Unknown),
+                Err(TextError::Unknown),
+                Ok(TextCommand::StripRoute {
+                    index: 0,
+                    bus: 0,
+                    on: true
+                }),
             ]
         );
     }

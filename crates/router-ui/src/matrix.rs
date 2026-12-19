@@ -1,113 +1,168 @@
 //! Routing Matrix (PLAN.md §9.3): strips are rows, buses are columns. Click a cell to switch the
-//! send on or off, drag it up/down to set the send gain, right-click to put it back to 0 dB.
+//! send on or off, drag it up or down to set its level, double-click for 0 dB, right-click to
+//! type the level.
 
-use crate::strips::truncate;
-use crate::view::{Ctx, bus_name};
-use crate::widgets::{self, db_text};
+use crate::controls::{self, Keys, adjust, control_area};
+use crate::network::{bus_sends, worst};
+use crate::strips::{send_popup, truncate};
+use crate::theme;
+use crate::view::{Ctx, bus_hint, bus_name, network_name};
+use crate::widgets::ShowSnapped as _;
+use crate::widgets::{self, GAIN, db_text};
 use app_core::types::Command;
 use audio_types::RouteSend;
-use egui::{Color32, Sense, Ui, WidgetType};
+use egui::{Color32, CornerRadius, Sense, Stroke, StrokeKind, Ui, WidgetType, vec2};
 
-const CELL: egui::Vec2 = egui::vec2(52.0, 30.0);
-const OFF: Color32 = Color32::from_gray(38);
-const ON: Color32 = Color32::from_rgb(50, 120, 190);
-
-/// dB per pixel of drag; holding Shift makes it fine.
-const DRAG_DB_PER_PX: f32 = 0.3;
-const DRAG_DB_PER_PX_FINE: f32 = 0.03;
+const CELL: egui::Vec2 = egui::vec2(58.0, 30.0);
+/// Pixels of drag from the bottom of the gain range to the top: 0.3 dB per pixel (Shift = fine).
+const DRAG_TRAVEL: f32 = 240.0;
 
 pub fn matrix(ui: &mut Ui, cx: &mut Ctx<'_>) {
+    let buses = cx.visible_buses();
     egui::ScrollArea::both()
         .auto_shrink([false, false])
-        .show(ui, |ui| {
+        .show_snapped(ui, |ui| {
             ui.add_space(4.0);
             egui::Grid::new("routing-matrix")
                 .spacing([4.0, 4.0])
                 .show(ui, |ui| {
                     ui.label("");
-                    for b in 0..cx.view.buses_shown {
-                        ui.vertical_centered(|ui| {
-                            ui.label(egui::RichText::new(bus_name(cx.snap, b)).strong());
-                            widgets::caption(
-                                ui,
-                                &truncate(cx.snap.buses[b].config.label.as_str(), 8),
+                    for &b in &buses {
+                        let (rect, r) = ui.allocate_exact_size(vec2(CELL.x, 32.0), Sense::hover());
+                        let p = ui.painter_at(rect);
+                        let name = p.text(
+                            rect.center_top(),
+                            egui::Align2::CENTER_TOP,
+                            bus_name(cx.snap, b),
+                            egui::FontId::proportional(15.0),
+                            theme::ACCENT,
+                        );
+                        // A small "Net" beside the name of a bus that goes over the network.
+                        let streams = bus_sends(cx.snap, b);
+                        if !streams.is_empty() {
+                            p.text(
+                                egui::pos2(rect.right() - 1.0, name.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                "Net",
+                                egui::FontId::proportional(9.5),
+                                worst(&streams).color(),
                             );
-                        });
+                            widgets::name(
+                                &r,
+                                WidgetType::Label,
+                                format!("Bus {} is sent over the network", b + 1),
+                            );
+                        }
+                        p.text(
+                            rect.center_bottom(),
+                            egui::Align2::CENTER_BOTTOM,
+                            truncate(cx.snap.buses[b].config.label.as_str(), 9),
+                            egui::FontId::proportional(10.5),
+                            theme::TEXT_WEAK,
+                        );
+                        r.on_hover_text(bus_hint(cx.snap, cx.devices, b));
                     }
                     ui.end_row();
-                    for i in 0..cx.view.strips_shown {
+                    for i in cx.visible_strips() {
                         let label = cx.snap.strips[i].config.label;
-                        ui.label(truncate(label.as_str(), 12));
-                        for b in 0..cx.view.buses_shown {
+                        ui.horizontal(|ui| {
+                            ui.set_min_width(96.0);
+                            ui.label(truncate(label.as_str(), 14));
+                            if let Some(stream) = network_name(cx.snap, i) {
+                                ui.label(egui::RichText::new("Net").small().color(theme::OK))
+                                    .on_hover_text(format!("Fed by the network stream {stream}"));
+                            }
+                        });
+                        for &b in &buses {
                             cell(ui, cx, i, b);
                         }
                         ui.end_row();
                     }
                 });
             ui.add_space(8.0);
-            widgets::caption(
-                ui,
-                "Click: on/off    Drag up/down: send gain (Shift = fine)    Right-click: 0 dB",
+            ui.label(
+                egui::RichText::new(
+                    "Click: on/off    Drag up/down: send level (Shift = fine)    \
+                     Double-click: 0 dB    Right-click: type it",
+                )
+                .size(12.0)
+                .color(theme::TEXT_WEAK),
             );
         });
 }
 
 fn cell(ui: &mut Ui, cx: &mut Ctx<'_>, i: usize, b: usize) {
     let send = cx.snap.strips[i].config.sends[b];
-    let (rect, resp) = ui.allocate_exact_size(CELL, Sense::click_and_drag());
-    widgets::name(
-        &resp,
-        WidgetType::Button,
-        format!("Route strip {} to bus {}", i + 1, b + 1),
-    );
+    let name = format!("Route strip {} to bus {}", i + 1, b + 1);
+    let (rect, mut resp) = control_area(ui, &name, CELL);
     let cmd = |send: RouteSend| Command::Route {
         strip: i as u8,
         bus: b as u8,
         send,
     };
 
-    if resp.clicked() {
+    let mut gain = send.gain_db;
+    let dragged = adjust(
+        ui,
+        &mut resp,
+        &mut gain,
+        &GAIN,
+        vec2(0.0, DRAG_TRAVEL),
+        Keys::All,
+    ) && !controls::double_clicked(&resp);
+
+    if controls::double_clicked(&resp) {
+        // ? The first click of the pair already toggled the send; this one toggles it back, so a
+        // ? double-click leaves it as it was and only resets the level.
+        cx.out.send(cmd(RouteSend {
+            enabled: !send.enabled,
+            gain_db: GAIN.default,
+            ..send
+        }));
+    } else if resp.clicked() {
         cx.out.send(cmd(RouteSend {
             enabled: !send.enabled,
             ..send
         }));
-    }
-    if resp.dragged() {
-        let fine = ui.input(|inp| inp.modifiers.shift);
-        let per_px = if fine {
-            DRAG_DB_PER_PX_FINE
-        } else {
-            DRAG_DB_PER_PX
-        };
-        let gain = (send.gain_db - resp.drag_delta().y * per_px).clamp(-60.0, 12.0);
-        // ? Dragging a cell that is off switches it on: setting a gain on a silent send would
+    } else if dragged {
+        // ? Dragging a cell that is off switches it on: setting a level on a silent send would
         // ? otherwise change nothing the user can hear.
-        if (gain - send.gain_db).abs() > f32::EPSILON || !send.enabled {
-            cx.out.send(cmd(RouteSend {
-                enabled: true,
-                gain_db: gain,
-                ..send
-            }));
-        }
-    }
-    if resp.secondary_clicked() {
         cx.out.send(cmd(RouteSend {
-            gain_db: 0.0,
+            enabled: true,
+            gain_db: gain,
             ..send
         }));
     }
 
+    let mut edited = send;
+    let mut changed = false;
+    let title = format!(
+        "{} to {}",
+        truncate(cx.snap.strips[i].config.label.as_str(), 10),
+        bus_name(cx.snap, b)
+    );
+    controls::popup(ui, &resp, &title, 170.0, |ui, p| {
+        changed = send_popup(ui, p, i, b, &mut edited);
+    });
+    if changed {
+        cx.out.send(cmd(edited));
+    }
+    widgets::name(&resp, WidgetType::Button, name);
+
     if ui.is_rect_visible(rect) {
-        let fill = if send.enabled { ON } else { OFF };
-        ui.painter().rect_filled(rect, 4.0, fill);
-        if resp.hovered() {
-            ui.painter().rect_stroke(
-                rect,
-                4.0,
-                egui::Stroke::new(1.0_f32, Color32::WHITE),
-                egui::StrokeKind::Inside,
-            );
-        }
+        let fill = if send.enabled {
+            theme::ROUTE_ON
+        } else {
+            theme::INSET
+        };
+        let hot = resp.hovered() || resp.has_focus();
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(4),
+            fill,
+            Stroke::new(1.0_f32, if hot { Color32::WHITE } else { theme::GRID }),
+            StrokeKind::Inside,
+        );
         let text = if send.enabled {
             db_text(send.gain_db)
         } else {
@@ -120,14 +175,14 @@ fn cell(ui: &mut Ui, cx: &mut Ctx<'_>, i: usize, b: usize) {
             if send.enabled {
                 Color32::WHITE
             } else {
-                Color32::from_gray(110)
+                theme::TEXT_WEAK
             },
         );
     }
     resp.on_hover_text(format!(
-        "{} ➡ {}: {}",
+        "{} > {}: {}",
         cx.snap.strips[i].config.label.as_str(),
-        bus_name(cx.snap, b),
+        bus_hint(cx.snap, cx.devices, b),
         if send.enabled {
             format!("{} dB", db_text(send.gain_db))
         } else {
@@ -142,8 +197,8 @@ mod tests {
 
     #[test]
     fn drag_steps_are_sane() {
-        // 100 px of drag is 30 dB normally and 3 dB when fine.
-        assert!((100.0 * DRAG_DB_PER_PX - 30.0).abs() < 1e-4);
-        assert!((100.0 * DRAG_DB_PER_PX_FINE - 3.0).abs() < 1e-4);
+        // 100 px of drag is 30 dB normally (and a tenth of that with Shift).
+        let db = (GAIN.max - GAIN.min) * 100.0 / DRAG_TRAVEL;
+        assert!((db - 30.0).abs() < 1e-4);
     }
 }

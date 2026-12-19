@@ -8,7 +8,8 @@
 
 use app_core::ControlApi;
 use app_core::control::ControlResult;
-use app_core::types::{Command, ControlError, MeterSnapshot, StateSnapshot};
+use app_core::types::{Command, ControlError, MeterSnapshot, Spectrum, StateSnapshot};
+use audio_types::AnalyzerSource;
 use platform_io::{AppInfo, DeviceInfo};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -26,6 +27,9 @@ pub type Connector = Box<dyn FnMut() -> ControlResult<Arc<dyn ControlApi>> + Sen
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq)]
+// ? A command with a whole EQ in it dwarfs the other jobs. Jobs are moved one at a time through
+// ? a channel at UI rates, so boxing it would only add an allocation.
+#[allow(clippy::large_enum_variant)]
 pub enum Job {
     Command(Command),
     /// `generation` is echoed in the reply: see `Model` for why.
@@ -33,6 +37,8 @@ pub enum Job {
         generation: u64,
     },
     Meters,
+    /// The spectrum behind the equaliser graph.
+    Spectrum(AnalyzerSource),
     Devices,
     Apps,
 }
@@ -46,6 +52,9 @@ pub enum Reply {
         snapshot: Box<StateSnapshot>,
     },
     Meters(Box<MeterSnapshot>),
+    Spectrum(Box<Spectrum>),
+    /// The daemon had no spectrum to give. Not worth a message: another request follows.
+    NoSpectrum,
     Devices(Vec<DeviceInfo>),
     Apps(Vec<AppInfo>),
     /// The daemon refused a command (the connection is fine).
@@ -132,6 +141,7 @@ impl Session {
         let Some(api) = self.api.clone() else {
             return Vec::new();
         };
+        let polled_spectrum = matches!(job, Job::Spectrum(_));
         let result = match job {
             Job::Command(c) => api.command(c).map(|()| None),
             Job::Snapshot { generation } => api.snapshot().map(|s| {
@@ -141,6 +151,9 @@ impl Session {
                 })
             }),
             Job::Meters => api.meters().map(|m| Some(Reply::Meters(Box::new(m)))),
+            Job::Spectrum(source) => api
+                .spectrum(source)
+                .map(|s| Some(Reply::Spectrum(Box::new(s)))),
             Job::Devices => api.devices().map(|d| Some(Reply::Devices(d))),
             Job::Apps => api.apps().map(|a| Some(Reply::Apps(a))),
         };
@@ -153,6 +166,8 @@ impl Session {
                 self.last_error.clone_from(&m);
                 vec![Reply::Disconnected(m)]
             }
+            // ? Asked 30 times a second: a refusal must not fill the status line.
+            Err(_) if polled_spectrum => vec![Reply::NoSpectrum],
             Err(e) => vec![Reply::Refused(e)],
         }
     }

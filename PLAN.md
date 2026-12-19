@@ -219,14 +219,14 @@ Each Java method is a one-line forward to `native` functions registered by Rust 
 
 ### 9.1 Modes
 - **Simple mode:** "Send ▸ [This phone's mic / App audio] ▸ to [discovered PC]" and "Receive ▸ [peer stream] ▸ to [speakers]" cards. One tap to connect. The buffer preset is picked from measured jitter.
-- **Expert mode:** the three layouts below, all over the same state. No OS popup windows anywhere; every inspector is inline.
+- **Expert mode:** the three layouts below plus the Network view (§9.5), all over the same state. No OS popup windows anywhere; every inspector is inline.
 
 ### 9.2 Console Strips view (VoiceMeeter-style, ships first, S7)
 - `egui::ScrollArea::horizontal()`: strips on the left, buses on the right, scrolls smoothly on narrow screens.
 - Strip column is 125 px wide: label, source picker, vertical stereo/N-ch meter, fader, Mute/Solo, routing buttons `A1..An / B1..Bn` (one per bus).
 - **Collapse (`«`)** shrinks a strip/bus to a **28 px meter pillar**: vertical meter, Mute, and the channel name drawn vertically.
 - **Right-click a routing button** → inline send-gain knob + pre/post toggle on the strip.
-- **Right-click the header/FX slot** → inline side drawer attached to that strip: gate / 3-band EQ / compressor. For LAN strips it also shows the stream inspector (§9.5).
+- **Right-click the header/FX slot** → inline side drawer attached to that strip: gate / equaliser curve / compressor. The curve, and the strip's EQ button, open the 12-band equaliser view, which fills the central area. A strip fed by a network stream says so and leads to the Network view (§9.5).
 
 ### 9.3 Routing Matrix view (S7)
 - Grid with strips as rows and buses as columns. A cell click toggles the send; dragging on a cell sets send gain. Fastest way to audit routing.
@@ -235,14 +235,14 @@ Each Java method is a one-line forward to `native` functions registered by Rust 
 - Two vertical `ScrollArea`s: Sources (left), Destinations (right).
 - Collapsed card (~52 px): device/app icon, editable label, live level bar as card background, fader, Mute/Solo, connection socket.
 - Drag from source socket to bus socket → cubic-bezier wire (`egui::Painter`). Right-click a wire → send gain.
-- `▾` or right-click on a card → **inline accordion drawer**: per-bus send faders, DSP, and for LAN streams the stream inspector.
+- `▾` or right-click on a card → **inline accordion drawer**: per-bus send faders and DSP. Cards of network streams carry a `Net` badge.
 - RichMotion: cards tilt slightly with `pointer.velocity()`, reorder with spring interpolation, particles move along wires while audio flows. EcoReducedMotion: instant snap, static anti-aliased wires.
 
-### 9.5 LAN stream inspector
-Codec (`PCM`/`Opus`), data type, channels, frames/pkt, DSCP, **Network Buffer slider** (Optimal 6 / Fast 12 / Medium 24 / Slow 48 / VerySlow 96 / Custom ms), packet duplication toggle. Live telemetry: buffer ms vs target, drift ppm, lost/late/underruns, last-packet age, RSSI/link speed.
+### 9.5 Network view
+The only place streams are set up: a table of incoming streams (network → strip) and one of outgoing streams (bus → network), 16 rows each, 8 shown. Incoming: on, name, sender address, rate/format (as received), channels, buffer (Optimal 6 / Fast 12 / Medium 24 / Slow 48 / VerySlow 96 / Custom ms), adaptive, strip, status. Outgoing: on, bus, name, address and port, channels, format (PCM or Opus), packet frames, send twice, status; DSCP and Opus settings behind a gear. Live telemetry in the status column (details in its tooltip): buffer ms vs target, drift ppm, lost/late/underruns, last-packet age. RSSI/link speed is not shown yet.
 
 ### 9.6 Top toolbar
-`[ Simple | Expert ]`, layout toggle `[ Strips | Matrix | Patchbay ]`, graphics profile `[ Rich | Eco | Custom ]`, discovered-peers quick-connect menu, engine status (RT load ‰, overruns), record button.
+`[ Simple | Expert ]`, layout toggle `[ Strips | Matrix | Patchbay | Network ]`, graphics profile `[ Rich | Eco | Custom ]`, discovered-peers quick-connect menu, engine status (RT load ‰, overruns), record button.
 
 ### 9.7 Touch & small screens (Android, and narrow desktop windows)
 When viewport width < 600 logical px or touch input is detected: fader grab handles ≥ 44 px, kinetic touch scrolling, strips default to collapsed pillars, and inspectors open full-width instead of side drawers.

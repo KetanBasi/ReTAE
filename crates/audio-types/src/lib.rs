@@ -10,11 +10,19 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+pub mod eq;
+pub use eq::{
+    EQ_BANDS, EqBand, EqKind, TONE_BANDS, default_eq, default_tone, effective_eq, sort_by_freq,
+    tone_in_use,
+};
+
 // SECTION: Engine-wide constants
 pub const MAX_STRIPS: usize = 16;
 pub const MAX_BUSES: usize = 16;
 pub const MAX_CHANNELS: usize = 8; // * VoiceMeeter buses are 8-channel; stereo is just ch=2
 pub const MAX_LAN_STREAMS: usize = 16;
+/// Outgoing LAN streams, and with it the number of bus-tap rings in the engine's port pool.
+pub const MAX_TX_STREAMS: usize = 16;
 pub const ENGINE_SAMPLE_RATE: u32 = 48_000;
 pub const ENGINE_BLOCK_FRAMES: usize = 128; // * 2.67 ms @ 48 kHz
 // !SECTION: Engine-wide constants
@@ -462,24 +470,7 @@ pub struct RouteSend {
     pub pre_fader: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct EqBand {
-    pub enabled: bool,
-    pub freq_hz: f32,
-    pub gain_db: f32,
-    pub q: f32,
-}
-
-impl Default for EqBand {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            freq_hz: 1000.0,
-            gain_db: 0.0,
-            q: 0.707,
-        }
-    }
-}
+// ? `EqBand` and its design maths live in the `eq` module (re-exported at the crate root).
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Gate {
@@ -523,11 +514,80 @@ impl Default for Compressor {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StripDsp {
     pub gate: Gate,
-    pub eq: [EqBand; 3],
+    /// The full 12-band equaliser. Paused (kept as it is) while `tone` is in use.
+    #[serde(with = "eq::serde_bands")]
+    pub eq: [EqBand; EQ_BANDS],
     pub comp: Compressor,
+    /// The Bass, Mid and Treble knobs. While they are audible they replace `eq`.
+    #[serde(default = "eq::default_tone")]
+    pub tone: [EqBand; TONE_BANDS],
+    /// Peak limiter after the fader, in dB; `LIMIT_OFF_DB` (or more) = off.
+    #[serde(default = "limit_off")]
+    pub limit_db: f32,
+    /// Master switch of the equaliser (the 12 bands and the knobs). Off keeps every setting.
+    #[serde(default = "eq_on")]
+    pub eq_on: bool,
+}
+
+/// The equaliser is on unless a profile says otherwise (older profiles have no such field).
+pub const fn eq_on() -> bool {
+    true
+}
+
+/// The limiter is off at and above this setting (the top of the fader scale).
+pub const LIMIT_OFF_DB: f32 = 12.0;
+/// The lowest limiter setting.
+pub const LIMIT_MIN_DB: f32 = -40.0;
+
+fn limit_off() -> f32 {
+    LIMIT_OFF_DB
+}
+
+// ? Not derived: a derived `Default` would give twelve copies of `EqBand::default()`, but every
+// ? slot has its own kind and frequency.
+impl Default for StripDsp {
+    fn default() -> Self {
+        Self {
+            gate: Gate::default(),
+            eq: default_eq(),
+            comp: Compressor::default(),
+            tone: default_tone(),
+            limit_db: LIMIT_OFF_DB,
+            // ? Off in a new setup (saved profiles without the field load as on, see `eq_on`).
+            eq_on: false,
+        }
+    }
+}
+
+/// What the Mono button of a strip or bus does to its two channels.
+///
+/// * `Stereo`: nothing (bit-exact bypass).
+/// * `Mono`: both channels carry (L + R) / 2.
+/// * `Swap`: left and right trade places.
+///
+/// The button cycles `Stereo` -> `Mono` -> `Swap` -> `Stereo`. Channels beyond the first two are
+/// never touched, and a one-channel strip has nothing to do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChannelMode {
+    #[default]
+    Stereo,
+    Mono,
+    Swap,
+}
+
+impl ChannelMode {
+    /// The mode one more click on the Mono button gives.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Stereo => Self::Mono,
+            Self::Mono => Self::Swap,
+            Self::Swap => Self::Stereo,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -537,11 +597,113 @@ pub struct StripConfig {
     pub channels: u8,
     pub gain_db: f32,
     pub pan: f32,
+    /// Distance in the position pad: 0 = near / front (no effect), 1 = far.
+    #[serde(default)]
+    pub depth: f32,
+    /// The Voice ("Color") and Modulation ("Fx") IntelliPan panels.
+    #[serde(default)]
+    pub fx: Intellipan,
     pub mute: bool,
     pub solo: bool,
+    /// The Mono button (see `ChannelMode`).
+    #[serde(default)]
+    pub mode: ChannelMode,
     pub dsp: StripDsp,
     pub sends: [RouteSend; MAX_BUSES],
 }
+
+// SECTION: IntelliPan
+/// What the second and third IntelliPan panels set (the first one is `pan` and `depth`).
+///
+/// * Voice panel ("Color"): `bright` left/right, `echo` up.
+/// * Modulation panel ("Fx"): `mod_rate` is the dot's position across the pad and `mod_depth`
+///   its height. Like VoiceMeeter's, the dot rests at the bottom middle. Along the bottom edge
+///   it is a fixed comb, higher up a chorus, with feedback on the left half and a fast, tiny
+///   wobble on the right (the map is `dsp::intellipan::mod_params`).
+///
+/// Every panel acts all the time: which one is on show is only a view (`ChannelViewState`).
+/// Neutral (the rest position of every pad) is a bit-exact bypass in the mixer.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Intellipan {
+    /// Tilt of the tone: -1 = darker (Lo), 0 = untouched, +1 = brighter (Hi).
+    pub bright: f32,
+    /// Amount of echo, 0 = none ..= 1.
+    pub echo: f32,
+    /// Across the modulation pad: 0 = left edge, 0.5 = middle (rest), 1 = right edge.
+    // ? The name is from the first design, where this axis was only the speed. It is kept so
+    // ? profiles saved since then still load; in VoiceMeeter's terms it is `fx_x + 0.5`.
+    pub mod_rate: f32,
+    /// Up the modulation pad: 0 = bottom edge (rest when `mod_rate` is 0.5), 1 = top. VoiceMeeter's
+    /// `fx_y`.
+    pub mod_depth: f32,
+    /// How much of the bass boost on the right half of the Modulation pad is in, as a multiple of
+    /// the built-in amount: 1 = as built (the default), 0 = none, up to `MOD_BASS_MAX`.
+    // ? The pad moves it back to 1 whenever the dot moves, so it is a per-position fine tune
+    // ? (right-click the pad), not a second setting to remember. A profile saved before this
+    // ? field existed loads as 1.
+    #[serde(default = "mod_bass_default")]
+    pub mod_bass: f32,
+    /// Where that bass boost ends: the corner (Hz) of the low-pass the boost goes through. Lower
+    /// puts the boost, and so the wobble you hear in it, on lower tones. Moves back to
+    /// `MOD_BASS_HZ` with the dot, like `mod_bass`.
+    #[serde(default = "mod_bass_hz_default")]
+    pub mod_bass_hz: f32,
+}
+
+/// The largest `Intellipan::mod_bass`.
+pub const MOD_BASS_MAX: f32 = 4.0;
+/// The range of `Intellipan::mod_bass_hz`, and what it is when nobody tuned it.
+pub const MOD_BASS_HZ_MIN: f32 = 60.0;
+pub const MOD_BASS_HZ_MAX: f32 = 4_000.0;
+pub const MOD_BASS_HZ: f32 = 1_000.0;
+
+pub const fn mod_bass_hz_default() -> f32 {
+    MOD_BASS_HZ
+}
+
+/// `Intellipan::mod_bass` when nobody tuned it.
+pub const fn mod_bass_default() -> f32 {
+    1.0
+}
+
+impl Default for Intellipan {
+    fn default() -> Self {
+        Self::NEUTRAL
+    }
+}
+
+impl Intellipan {
+    // ? The across position rests in the middle so the Modulation pad's dot starts at the bottom
+    // ? middle, like VoiceMeeter's.
+    pub const NEUTRAL: Self = Self {
+        bright: 0.0,
+        echo: 0.0,
+        mod_rate: 0.5,
+        mod_depth: 0.0,
+        mod_bass: 1.0,
+        mod_bass_hz: MOD_BASS_HZ,
+    };
+
+    /// Nothing is audible: the mixer skips the whole stage.
+    pub fn is_neutral(&self) -> bool {
+        // ? Off the middle at the bottom is audible (a fixed comb), so the across position counts.
+        self.bright == 0.0 && self.echo == 0.0 && self.mod_depth == 0.0 && self.mod_rate == 0.5
+    }
+
+    /// `None` when a value is not a number; otherwise every value clamped into its range.
+    pub fn sanitized(&self) -> Option<Self> {
+        let ok = |v: f32, lo: f32, hi: f32| v.is_finite().then(|| v.clamp(lo, hi));
+        Some(Self {
+            bright: ok(self.bright, -1.0, 1.0)?,
+            echo: ok(self.echo, 0.0, 1.0)?,
+            mod_rate: ok(self.mod_rate, 0.0, 1.0)?,
+            mod_depth: ok(self.mod_depth, 0.0, 1.0)?,
+            mod_bass: ok(self.mod_bass, 0.0, MOD_BASS_MAX)?,
+            mod_bass_hz: ok(self.mod_bass_hz, MOD_BASS_HZ_MIN, MOD_BASS_HZ_MAX)?,
+        })
+    }
+}
+// !SECTION: IntelliPan
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BusConfig {
@@ -550,7 +712,17 @@ pub struct BusConfig {
     pub channels: u8,
     pub gain_db: f32,
     pub mute: bool,
-    pub eq: [EqBand; 3],
+    #[serde(with = "eq::serde_bands")]
+    pub eq: [EqBand; EQ_BANDS],
+    /// The Bass, Mid and Treble knobs; while they are audible they replace `eq`.
+    #[serde(default = "eq::default_tone")]
+    pub tone: [EqBand; TONE_BANDS],
+    /// Master switch of the equaliser (see `StripDsp::eq_on`).
+    #[serde(default = "eq_on")]
+    pub eq_on: bool,
+    /// The Mono button (see `ChannelMode`).
+    #[serde(default)]
+    pub mode: ChannelMode,
     pub record: bool,
 }
 // ? UI-only state (collapsed/expanded, card order) lives in app-core's UiLayout, not here.
@@ -582,6 +754,15 @@ pub enum ClockDomain {
     External { target_ms: f32 },
 }
 
+/// Which channel the spectrum analyzer listens to (post-EQ, mixed to mono).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AnalyzerSource {
+    #[default]
+    Off,
+    Strip(StripId),
+    Bus(BusId),
+}
+
 /// !! Must stay `Copy` and small: popping/dropping on the RT thread may never free().
 /// ? Device names, sockets, configs never travel here — the control plane opens
 /// ? devices on its own thread, wires them to a PortSlot, then sends `Attach*`.
@@ -603,9 +784,34 @@ pub enum EngineCommand {
         strip: StripId,
         solo: bool,
     },
-    SetStripDsp {
+    /// Position-pad distance, 0 (bit-exact bypass) ..= 1 (far: quieter and duller).
+    SetStripDepth {
         strip: StripId,
-        dsp: StripDsp,
+        depth: f32,
+    },
+    /// The Voice and Modulation IntelliPan panels (16 bytes; all zero = bit-exact bypass).
+    SetStripFx {
+        strip: StripId,
+        fx: Intellipan,
+    },
+    SetStripGate {
+        strip: StripId,
+        gate: Gate,
+    },
+    SetStripComp {
+        strip: StripId,
+        comp: Compressor,
+    },
+    /// Peak limiter after the fader (`LIMIT_OFF_DB` or more = off).
+    SetStripLimit {
+        strip: StripId,
+        limit_db: f32,
+    },
+    /// One EQ slot (`band < EQ_BANDS`). The mixer glides to the new values.
+    SetStripEqBand {
+        strip: StripId,
+        band: u8,
+        params: EqBand,
     },
     SetRouteSend {
         strip: StripId,
@@ -620,9 +826,21 @@ pub enum EngineCommand {
         bus: BusId,
         mute: bool,
     },
-    SetBusEq {
+    /// The Mono button of a strip.
+    SetStripMode {
+        strip: StripId,
+        mode: ChannelMode,
+    },
+    /// The Mono button of a bus.
+    SetBusMode {
         bus: BusId,
-        eq: [EqBand; 3],
+        mode: ChannelMode,
+    },
+    /// One EQ slot of a bus (`band < EQ_BANDS`).
+    SetBusEqBand {
+        bus: BusId,
+        band: u8,
+        params: EqBand,
     },
     SetBusRecord {
         bus: BusId,
@@ -656,6 +874,21 @@ pub enum EngineCommand {
     },
     DetachBusOutput {
         bus: BusId,
+    },
+    /// Copy `bus` into a tap ring as `channels` interleaved channels. Independent of the bus's
+    /// device output, and several taps may source one bus. Send it again for the same slot to
+    /// move the tap to another bus.
+    AttachBusTap {
+        bus: BusId,
+        slot: PortSlot,
+        channels: u8,
+    },
+    DetachBusTap {
+        slot: PortSlot,
+    },
+    /// Choose what feeds the analyzer ring and the live EQ band gains.
+    SetAnalyzer {
+        source: AnalyzerSource,
     },
 }
 // !SECTION: RT commands (control plane -> RT mixer)
@@ -719,6 +952,9 @@ pub struct Telemetry {
     pub any_audio_active: AtomicBool,
     pub rt_load_permille: AtomicU32, // mixer time / block time * 1000
     pub rt_overruns: AtomicU32,
+    /// f32: the gain each EQ slot of the analyzed channel is applying right now (static gain plus
+    /// the dynamic part). 0 for disabled slots, cuts, notches, and while the analyzer is off.
+    pub analyzer_gain_db: [AtomicU32; EQ_BANDS],
 }
 
 impl Default for Telemetry {
@@ -730,6 +966,7 @@ impl Default for Telemetry {
             any_audio_active: AtomicBool::new(false),
             rt_load_permille: AtomicU32::new(0),
             rt_overruns: AtomicU32::new(0),
+            analyzer_gain_db: core::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
         }
     }
 }
@@ -747,6 +984,110 @@ mod tests {
         let sz = core::mem::size_of::<EngineCommand>();
         println!("EngineCommand = {sz} bytes");
         assert!(sz <= 128);
+    }
+
+    #[test]
+    fn intellipan_is_neutral_by_default_and_clamps_what_it_is_given() {
+        assert!(Intellipan::default().is_neutral());
+        // Off the middle along the bottom is a fixed comb: heard, so not neutral.
+        assert!(
+            !Intellipan {
+                mod_rate: 1.0,
+                ..Intellipan::NEUTRAL
+            }
+            .is_neutral()
+        );
+        assert!(
+            !Intellipan {
+                mod_depth: 0.01,
+                ..Intellipan::NEUTRAL
+            }
+            .is_neutral()
+        );
+        assert!(
+            !Intellipan {
+                echo: 0.01,
+                ..Intellipan::NEUTRAL
+            }
+            .is_neutral()
+        );
+        let wild = Intellipan {
+            bright: -9.0,
+            echo: 4.0,
+            mod_rate: -1.0,
+            mod_depth: 0.5,
+            mod_bass: 9.0,
+            mod_bass_hz: 1.0,
+        };
+        let fixed = wild.sanitized().unwrap();
+        assert_eq!((fixed.bright, fixed.echo, fixed.mod_rate), (-1.0, 1.0, 0.0));
+        assert_eq!(fixed.mod_depth, 0.5);
+        assert_eq!(fixed.mod_bass, MOD_BASS_MAX);
+        assert_eq!(fixed.mod_bass_hz, MOD_BASS_HZ_MIN);
+        for bad in [f32::NAN, f32::INFINITY] {
+            assert!(Intellipan { echo: bad, ..wild }.sanitized().is_none());
+            assert!(
+                Intellipan {
+                    bright: bad,
+                    ..wild
+                }
+                .sanitized()
+                .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn analyzer_source_roundtrips_and_defaults_to_off() {
+        assert_eq!(AnalyzerSource::default(), AnalyzerSource::Off);
+        for source in [
+            AnalyzerSource::Off,
+            AnalyzerSource::Strip(StripId(3)),
+            AnalyzerSource::Bus(BusId(15)),
+        ] {
+            let p = postcard::to_stdvec(&source).unwrap();
+            assert_eq!(postcard::from_bytes::<AnalyzerSource>(&p).unwrap(), source);
+            let j = serde_json::to_string(&source).unwrap();
+            assert_eq!(serde_json::from_str::<AnalyzerSource>(&j).unwrap(), source);
+        }
+    }
+
+    #[test]
+    fn strip_config_written_before_depth_existed_still_loads() {
+        let strip = StripConfig {
+            label: FixedStr::from_str_trunc("Mic"),
+            source: SourceEndpoint::Unassigned,
+            channels: 1,
+            gain_db: -4.0,
+            pan: 0.25,
+            depth: 0.5,
+            fx: Intellipan {
+                bright: -0.5,
+                echo: 0.25,
+                mod_rate: 0.75,
+                mod_depth: 0.5,
+                mod_bass: 1.5,
+                mod_bass_hz: 300.0,
+            },
+            mute: false,
+            solo: false,
+            mode: ChannelMode::Stereo,
+            dsp: StripDsp::default(),
+            sends: [RouteSend::default(); MAX_BUSES],
+        };
+        let t = toml::to_string(&strip).unwrap();
+        assert_eq!(toml::from_str::<StripConfig>(&t).unwrap(), strip, "{t}");
+        let old: String = t
+            .lines()
+            .filter(|l| !l.starts_with("depth"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_ne!(old, t);
+        let loaded = toml::from_str::<StripConfig>(&old).unwrap();
+        assert_eq!(loaded.depth, 0.0);
+        assert_eq!(loaded.pan, 0.25);
+        let p = postcard::to_stdvec(&strip).unwrap();
+        assert_eq!(postcard::from_bytes::<StripConfig>(&p).unwrap(), strip);
     }
 
     #[test]

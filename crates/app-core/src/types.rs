@@ -4,14 +4,119 @@
 pub use crate::recorder::{RecordFormat, RecordingState};
 use crate::ui_state::UiLayout;
 use audio_types::{
-    BusConfig, EqBand, RouteSend, SinkEndpoint, SourceEndpoint, StripConfig, StripDsp,
+    AnalyzerSource, BusConfig, ChannelMode, EQ_BANDS, EqBand, Intellipan, LanRxConfig, LanTxConfig,
+    MAX_LAN_STREAMS, MAX_TX_STREAMS, RouteSend, SinkEndpoint, SourceEndpoint, StripConfig,
+    StripDsp, TONE_BANDS, VbanDataType,
 };
+pub use net_vban::stream::FORMAT_OPUS;
 use platform_io::{Capabilities, StreamStats};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddrV4;
 
 /// Bumped whenever a message changes shape. The IPC handshake refuses a mismatch.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 9;
+
+// SECTION: Network stream tables
+/// Rows in each of the two stream tables (incoming and outgoing).
+pub const STREAM_ROWS: usize = 16;
+// ? A row of each table needs one receive slot or one tap ring, so the tables must not be longer
+// ? than either. Checked at compile time.
+const _: () = assert!(STREAM_ROWS <= MAX_LAN_STREAMS && STREAM_ROWS <= MAX_TX_STREAMS);
+
+/// One row of the incoming table. While it is enabled and running it **takes over** the input of
+/// `strip`; the strip's own `source` is kept and comes back when the row is off or cleared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncomingStream {
+    pub enabled: bool,
+    /// `source_ipv4` must name the sender: `0.0.0.0` is refused.
+    pub config: LanRxConfig,
+    pub strip: u8,
+    /// Channels of the strip while this row feeds it (1..=8).
+    pub channels: u8,
+}
+
+/// One row of the outgoing table: a tap on `bus`, independent of the bus's device output.
+/// Several rows may use one bus. The tap carries the bus's `channels`; `config.channels` is what
+/// goes on the wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutgoingStream {
+    pub enabled: bool,
+    pub bus: u8,
+    pub config: LanTxConfig,
+}
+
+/// What a running incoming stream has seen on the wire.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamFacts {
+    /// 0 until a packet arrives.
+    pub sample_rate: u32,
+    /// 0 until a packet was decoded; `format` and `frames_per_packet` mean nothing before that.
+    pub channels: u16,
+    /// A `VbanDataType` byte or [`FORMAT_OPUS`]; see [`format_name`].
+    pub format: u8,
+    pub frames_per_packet: u32,
+    pub lost: u32,
+    pub late: u32,
+    /// Packets refused because they are not 48 kHz (`sample_rate` says what they are).
+    pub wrong_rate: u32,
+    pub unsupported: u32,
+    pub bad_payload: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IncomingState {
+    /// `None` = an empty row.
+    pub stream: Option<IncomingStream>,
+    /// `Idle` for an empty or disabled row.
+    pub link: LinkState,
+    /// All zero while the row is not running.
+    pub facts: StreamFacts,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OutgoingState {
+    /// `None` = an empty row.
+    pub stream: Option<OutgoingStream>,
+    /// `Idle` for an empty or disabled row.
+    pub link: LinkState,
+    /// While the row is running.
+    pub tx: Option<TxState>,
+}
+
+/// A short name for a wire data format code (`StreamFacts::format`, `SeenSenderState::format`).
+pub fn format_name(format: u8) -> &'static str {
+    if format == FORMAT_OPUS {
+        return "Opus";
+    }
+    match VbanDataType::from_byte(format) {
+        VbanDataType::Byte8 => "Int8",
+        VbanDataType::Int16 => "Int16",
+        VbanDataType::Int24 => "Int24",
+        VbanDataType::Int32 => "Int32",
+        VbanDataType::Float32 => "Float32",
+        VbanDataType::Float64 => "Float64",
+        VbanDataType::Bits12 => "12-bit",
+        VbanDataType::Bits10 => "10-bit",
+    }
+}
+// !SECTION: Network stream tables
+
+// SECTION: Spectrum
+/// Log-spaced bins of a [`Spectrum`], 20 Hz to 20 kHz (see `crate::spectrum` for their edges).
+pub const SPECTRUM_BINS: usize = 96;
+
+/// What `ControlApi::spectrum` returns.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Spectrum {
+    /// The channel this is about.
+    pub source: AnalyzerSource,
+    /// `SPECTRUM_BINS` levels in dBFS (a full-scale sine reads about 0), never below
+    /// `crate::spectrum::FLOOR_DB`.
+    pub bins_db: Vec<f32>,
+    /// The gain each EQ slot of that channel applies right now (static plus dynamic part).
+    pub band_gain_db: [f32; EQ_BANDS],
+}
+// !SECTION: Spectrum
 
 // SECTION: Errors
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +168,16 @@ pub enum Command {
         strip: u8,
         pan: f32,
     },
+    /// Distance in the position pad: 0 = near / front (no effect), 1 = far.
+    StripDepth {
+        strip: u8,
+        depth: f32,
+    },
+    /// The Voice and Modulation IntelliPan panels (see `audio_types::Intellipan`).
+    StripFx {
+        strip: u8,
+        fx: Intellipan,
+    },
     StripMute {
         strip: u8,
         mute: bool,
@@ -70,6 +185,11 @@ pub enum Command {
     StripSolo {
         strip: u8,
         solo: bool,
+    },
+    /// The Mono button of a strip: stereo, mono, or left and right swapped.
+    StripMode {
+        strip: u8,
+        mode: ChannelMode,
     },
     StripLabel {
         strip: u8,
@@ -79,7 +199,9 @@ pub enum Command {
         strip: u8,
         dsp: StripDsp,
     },
-    /// Open `source` into the strip. `Unassigned` closes whatever is open.
+    /// Open `source` into the strip. `Unassigned` closes whatever is open. `LanIn` is refused:
+    /// network inputs are rows of the incoming table (`SetIncoming`). While such a row feeds the
+    /// strip, the new source is only remembered and opens when the row goes off.
     StripSource {
         strip: u8,
         source: SourceEndpoint,
@@ -98,23 +220,60 @@ pub enum Command {
         bus: u8,
         mute: bool,
     },
+    /// The Mono button of a bus.
+    BusMode {
+        bus: u8,
+        mode: ChannelMode,
+    },
     BusLabel {
         bus: u8,
         label: String,
     },
+    /// The bus equaliser: the 12 bands, and the Bass/Mid/Treble knobs that replace them while
+    /// they are audible (see `audio_types::effective_eq`).
     BusEq {
         bus: u8,
-        eq: [EqBand; 3],
+        eq: [EqBand; EQ_BANDS],
+        tone: [EqBand; TONE_BANDS],
+    },
+    /// The master switch of a bus equaliser (a strip's travels inside `StripDsp::eq_on`). Off
+    /// keeps every band and knob; they play again when it is switched on.
+    BusEqOn {
+        bus: u8,
+        on: bool,
+    },
+    /// Put strip `strip` back to a fresh one: label, fader, pan, position, mute, solo, DSP and
+    /// sends. Refused while it has a source or a network row, or while it is strip 1.
+    ResetStrip {
+        strip: u8,
+    },
+    /// Put bus `bus` back to a fresh one. Refused while it has a sink or a network row, while a
+    /// strip still sends to it, or while it is bus 1.
+    ResetBus {
+        bus: u8,
     },
     BusRecord {
         bus: u8,
         enabled: bool,
     },
-    /// Open `sink` for the bus. `Unassigned` closes whatever is open.
+    /// Open `sink` for the bus. `Unassigned` closes whatever is open. `LanOut` is refused:
+    /// network outputs are rows of the outgoing table (`SetOutgoing`). A new channel count also
+    /// restarts the bus's outgoing taps.
     BusSink {
         bus: u8,
         sink: SinkEndpoint,
         channels: u8,
+    },
+    /// Replace row `index` (0..`STREAM_ROWS`) of the incoming table; `None` clears it. A row
+    /// that cannot start is kept with `LinkState::Failed`, and the command reports why.
+    SetIncoming {
+        index: u8,
+        stream: Option<IncomingStream>,
+    },
+    /// Replace row `index` (0..`STREAM_ROWS`) of the outgoing table; `None` clears it.
+    SetOutgoing {
+        index: u8,
+        stream: Option<OutgoingStream>,
     },
     /// Who may send audio to a LAN input that does not name a source IP.
     RxPolicy {
@@ -172,10 +331,14 @@ pub struct TxState {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StripState {
+    /// `config.source` is the strip's own source, also while a network row has taken over.
     pub config: StripConfig,
+    /// The state of whatever feeds the strip now (its own source, or the network row).
     pub link: LinkState,
     /// Device streams only.
     pub stream: Option<StreamStats>,
+    /// The row of the incoming table that feeds this strip, if one does.
+    pub network_in: Option<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -183,8 +346,6 @@ pub struct BusState {
     pub config: BusConfig,
     pub link: LinkState,
     pub stream: Option<StreamStats>,
-    /// LAN output only.
-    pub tx: Option<TxState>,
     /// The file being written while `config.record` is on.
     pub recording: Option<RecordingState>,
     /// Why the last attempt to start a recording failed (folder not writable, no free ring).
@@ -231,6 +392,8 @@ pub struct SeenSenderState {
     pub stream_name: String,
     pub channels: u16,
     pub sample_rate: u32,
+    /// A `VbanDataType` byte or [`FORMAT_OPUS`]; see [`format_name`].
+    pub format: u8,
     pub packets: u32,
 }
 
@@ -252,6 +415,10 @@ pub struct StateSnapshot {
     pub rx_port: u16,
     pub strips: Vec<StripState>,
     pub buses: Vec<BusState>,
+    /// The incoming stream table: always `STREAM_ROWS` entries, indexed by row.
+    pub incoming: Vec<IncomingState>,
+    /// The outgoing stream table: always `STREAM_ROWS` entries, indexed by row.
+    pub outgoing: Vec<OutgoingState>,
     pub policy: PolicyState,
     pub beacon: bool,
     pub peers: Vec<PeerState>,
@@ -262,6 +429,68 @@ pub struct StateSnapshot {
     pub profile: Option<String>,
     pub profiles: Vec<String>,
     pub ui: UiLayout,
+}
+
+impl StateSnapshot {
+    /// May strip `i` be deleted (hidden and reset)? Not strip 1, which keeps the expert panel
+    /// with at least one route, and not while it has a device or a network stream.
+    pub fn strip_deletable(&self, i: usize) -> bool {
+        self.strip_delete_blocker(i).is_none()
+    }
+
+    /// Why strip `i` cannot be deleted, in words for a tooltip; None when it can.
+    pub fn strip_delete_blocker(&self, i: usize) -> Option<&'static str> {
+        let Some(s) = self.strips.get(i) else {
+            return Some("There is no such strip");
+        };
+        if i == 0 {
+            return Some("Strip 1 always stays, so the mixer keeps at least one input");
+        }
+        let fed = self
+            .incoming
+            .iter()
+            .any(|r| r.stream.is_some_and(|x| usize::from(x.strip) == i));
+        if s.config.source != SourceEndpoint::Unassigned {
+            Some("Pick \"— no source —\" for this strip first")
+        } else if s.network_in.is_some() || fed {
+            Some("A network stream feeds this strip; remove it in the Network view first")
+        } else {
+            None
+        }
+    }
+
+    /// May bus `b` be deleted? Not bus 1, and not while it has a device, a network stream, or a
+    /// strip sending into it.
+    pub fn bus_deletable(&self, b: usize) -> bool {
+        self.bus_delete_blocker(b).is_none()
+    }
+
+    /// Why bus `b` cannot be deleted; None when it can.
+    pub fn bus_delete_blocker(&self, b: usize) -> Option<&'static str> {
+        let Some(x) = self.buses.get(b) else {
+            return Some("There is no such bus");
+        };
+        if b == 0 {
+            return Some("Bus A1 always stays, so the mixer keeps at least one output");
+        }
+        let sent = self
+            .outgoing
+            .iter()
+            .any(|r| r.stream.is_some_and(|x| usize::from(x.bus) == b));
+        let routed = self
+            .strips
+            .iter()
+            .any(|s| s.config.sends.get(b).is_some_and(|send| send.enabled));
+        if x.config.sink != SinkEndpoint::Unassigned {
+            Some("Pick \"— no output —\" for this bus first")
+        } else if sent {
+            Some("A network stream sends this bus; remove it in the Network view first")
+        } else if routed {
+            Some("A strip still routes into this bus; switch that route off first")
+        } else {
+            None
+        }
+    }
 }
 // !SECTION: State
 
@@ -410,5 +639,104 @@ mod tests {
         let err = ControlError::Backend("no such device: x".into());
         let bytes = postcard::to_stdvec(&err).unwrap();
         assert_eq!(postcard::from_bytes::<ControlError>(&bytes).unwrap(), err);
+    }
+
+    fn round_trip<T>(v: &T)
+    where
+        T: Serialize + for<'de> Deserialize<'de> + PartialEq + core::fmt::Debug,
+    {
+        let bytes = postcard::to_stdvec(v).unwrap();
+        assert_eq!(&postcard::from_bytes::<T>(&bytes).unwrap(), v);
+    }
+
+    #[test]
+    fn the_stream_table_messages_survive_postcard() {
+        let incoming = IncomingStream {
+            enabled: true,
+            config: LanRxConfig {
+                source_ipv4: [192, 168, 1, 4],
+                stream_name: audio_types::FixedStr::from_str_trunc("Stream1"),
+                ..LanRxConfig::default()
+            },
+            strip: 3,
+            channels: 2,
+        };
+        let outgoing = OutgoingStream {
+            enabled: false,
+            bus: 5,
+            config: LanTxConfig {
+                peer_ipv4: [10, 0, 0, 7],
+                duplicate: true,
+                ..LanTxConfig::default()
+            },
+        };
+        for stream in [Some(incoming), None] {
+            round_trip(&Command::SetIncoming { index: 15, stream });
+        }
+        for stream in [Some(outgoing), None] {
+            round_trip(&Command::SetOutgoing { index: 0, stream });
+        }
+        round_trip(&IncomingState {
+            stream: Some(incoming),
+            link: LinkState::Failed("no".into()),
+            facts: StreamFacts {
+                sample_rate: 48_000,
+                channels: 2,
+                format: FORMAT_OPUS,
+                frames_per_packet: 128,
+                lost: 1,
+                late: 2,
+                wrong_rate: 3,
+                unsupported: 4,
+                bad_payload: 5,
+            },
+        });
+        round_trip(&OutgoingState {
+            stream: Some(outgoing),
+            link: LinkState::Running,
+            tx: Some(TxState {
+                packets: 9,
+                ..TxState::default()
+            }),
+        });
+        round_trip(&Command::StripDepth {
+            strip: 1,
+            depth: 0.5,
+        });
+        round_trip(&Command::StripFx {
+            strip: 2,
+            fx: Intellipan {
+                bright: -0.5,
+                echo: 0.25,
+                mod_rate: 0.5,
+                mod_depth: 1.0,
+                mod_bass: 2.0,
+                mod_bass_hz: 250.0,
+            },
+        });
+        // The 12-band EQ messages, which use their own serde for the array.
+        let mut dsp = StripDsp::default();
+        dsp.eq[11].enabled = true;
+        dsp.eq[11].range_db = -6.0;
+        round_trip(&Command::StripDsp { strip: 0, dsp });
+        round_trip(&Command::BusEq {
+            bus: 2,
+            eq: dsp.eq,
+            tone: dsp.tone,
+        });
+        round_trip(&Command::ResetStrip { strip: 3 });
+        round_trip(&Command::ResetBus { bus: 4 });
+        round_trip(&Spectrum {
+            source: AnalyzerSource::Bus(audio_types::BusId(2)),
+            bins_db: vec![-3.0; SPECTRUM_BINS],
+            band_gain_db: [1.5; EQ_BANDS],
+        });
+    }
+
+    #[test]
+    fn every_data_format_has_a_name() {
+        assert_eq!(format_name(VbanDataType::Int16 as u8), "Int16");
+        assert_eq!(format_name(VbanDataType::Float32 as u8), "Float32");
+        assert_eq!(format_name(FORMAT_OPUS), "Opus");
     }
 }

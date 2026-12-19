@@ -17,6 +17,8 @@ pub struct EngineStats {
     pub output_overruns: AtomicU32,
     /// Blocks dropped because a recorder ring was full (writer thread too slow).
     pub recorder_overruns: AtomicU32,
+    /// Blocks dropped because a bus-tap ring was full (network TX thread not draining).
+    pub tap_overruns: AtomicU32,
     /// Commands ignored: bad id, bad slot, non-finite or out-of-range value.
     pub rejected_commands: AtomicU32,
 }

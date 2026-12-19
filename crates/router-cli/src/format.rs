@@ -3,6 +3,7 @@
 
 use app_core::types::{
     ClickLoopReport, LinkState, MeterSnapshot, ProbeReport, ProbeRequest, RttReport, StateSnapshot,
+    format_name,
 };
 use audio_types::{SinkEndpoint, SourceEndpoint};
 use platform_io::{AppInfo, DeviceInfo, DeviceKind};
@@ -61,15 +62,9 @@ fn source_text(source: &SourceEndpoint) -> String {
         SourceEndpoint::VirtualInput { index } => format!("virtual input {index}"),
         SourceEndpoint::AndroidMic { .. } => "android mic".into(),
         SourceEndpoint::AndroidPlaybackCapture { .. } => "android playback capture".into(),
-        SourceEndpoint::LanIn(rx) => {
-            let ip = rx.source_ipv4;
-            let from = if ip == [0; 4] {
-                "any".to_owned()
-            } else {
-                format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
-            };
-            format!("lan {:?} from {from}", rx.stream_name.as_str())
-        }
+        // ? The daemon no longer puts network streams here (see the stream tables), but the
+        // ? contract still has the variant.
+        SourceEndpoint::LanIn(_) => "network".into(),
     }
 }
 
@@ -78,18 +73,7 @@ fn sink_text(sink: &SinkEndpoint) -> String {
         SinkEndpoint::Unassigned => "-".into(),
         SinkEndpoint::HardwareOutput { device_id } => format!("output {}", device_id.as_str()),
         SinkEndpoint::VirtualMic { index } => format!("virtual mic {index}"),
-        SinkEndpoint::LanOut(tx) => {
-            let ip = tx.peer_ipv4;
-            format!(
-                "lan {:?} to {}.{}.{}.{}:{}",
-                tx.stream_name.as_str(),
-                ip[0],
-                ip[1],
-                ip[2],
-                ip[3],
-                tx.port
-            )
-        }
+        SinkEndpoint::LanOut(_) => "network".into(),
     }
 }
 
@@ -136,10 +120,15 @@ pub fn status(state: &StateSnapshot, meters: &MeterSnapshot) -> String {
     let _ = writeln!(s, "\ninputs");
     let mut any = false;
     for (i, strip) in state.strips.iter().enumerate() {
-        if matches!(strip.config.source, SourceEndpoint::Unassigned) {
+        if matches!(strip.config.source, SourceEndpoint::Unassigned) && strip.network_in.is_none() {
             continue;
         }
         any = true;
+        // A running incoming stream replaces the strip's own source.
+        let source = match strip.network_in {
+            Some(r) => format!("incoming stream {}", u32::from(r) + 1),
+            None => source_text(&strip.config.source),
+        };
         let level = meters
             .strips
             .get(i)
@@ -148,7 +137,7 @@ pub fn status(state: &StateSnapshot, meters: &MeterSnapshot) -> String {
             s,
             "  {i:>2}  {:<12} {:<34} {:<8} {:>7} dB  gain {:+.1}{}{}",
             strip.config.label.as_str(),
-            source_text(&strip.config.source),
+            source,
             link_text(&strip.link),
             level,
             strip.config.gain_db,
@@ -179,10 +168,36 @@ pub fn status(state: &StateSnapshot, meters: &MeterSnapshot) -> String {
     let _ = writeln!(s, "\noutputs");
     let mut any = false;
     for (i, bus) in state.buses.iter().enumerate() {
-        if matches!(bus.config.sink, SinkEndpoint::Unassigned) {
+        // The enabled outgoing rows that send this bus. They do not need a device output.
+        let taps: Vec<(usize, &LinkState)> = state
+            .outgoing
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| {
+                o.stream
+                    .is_some_and(|s| s.enabled && usize::from(s.bus) == i)
+            })
+            .map(|(r, o)| (r, &o.link))
+            .collect();
+        let no_device = matches!(bus.config.sink, SinkEndpoint::Unassigned);
+        if no_device && taps.is_empty() && !bus.config.record {
             continue;
         }
         any = true;
+        let mut sink = sink_text(&bus.config.sink);
+        let mut link = &bus.link;
+        if no_device {
+            if let Some(&(_, first)) = taps.first() {
+                let rows: Vec<String> = taps.iter().map(|(r, _)| (r + 1).to_string()).collect();
+                sink = format!("outgoing stream {}", rows.join(", "));
+                // Running if any row is; otherwise say why the first one is not.
+                link = taps
+                    .iter()
+                    .map(|&(_, l)| l)
+                    .find(|&l| *l == LinkState::Running)
+                    .unwrap_or(first);
+            }
+        }
         let level = meters
             .buses
             .get(i)
@@ -191,24 +206,20 @@ pub fn status(state: &StateSnapshot, meters: &MeterSnapshot) -> String {
             s,
             "  {i:>2}  {:<12} {:<34} {:<8} {:>7} dB  gain {:+.1}{}{}",
             bus.config.label.as_str(),
-            sink_text(&bus.config.sink),
-            link_text(&bus.link),
+            sink,
+            link_text(link),
             level,
             bus.config.gain_db,
             if bus.config.mute { "  MUTE" } else { "" },
             if bus.config.record { "  REC" } else { "" },
         );
-        if let Some(tx) = bus.tx {
-            let _ = writeln!(
-                s,
-                "      sent {} packets / {} bytes  errors {}  dropped frames {}",
-                tx.packets, tx.bytes, tx.send_errors, tx.dropped_frames
-            );
-        }
     }
     if !any {
         let _ = writeln!(s, "  (none assigned)");
     }
+
+    s.push_str(&incoming_table(state));
+    s.push_str(&outgoing_table(state));
 
     let allowed = if state.policy.accept_any {
         "anyone".to_owned()
@@ -223,7 +234,9 @@ pub fn status(state: &StateSnapshot, meters: &MeterSnapshot) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let _ = writeln!(s, "\nmay send audio here: {allowed}");
+    // ? Audio is received only from the addresses named in the incoming table; this list is
+    // ? about remote commands.
+    let _ = writeln!(s, "\nmay send commands (VBAN-TEXT) here: {allowed}");
 
     if !state.peers.is_empty() {
         let _ = writeln!(s, "\npeers (answered a VBAN-SERVICE ping)");
@@ -247,21 +260,109 @@ pub fn status(state: &StateSnapshot, meters: &MeterSnapshot) -> String {
         }
     }
     if !state.seen_senders.is_empty() {
-        let _ = writeln!(s, "\nincoming, not assigned to any input");
+        let _ = writeln!(s, "\nheard on the network, not received by any stream");
         for q in &state.seen_senders {
             let _ = writeln!(
                 s,
-                "  {:<16} {:<16} {} ch @ {} Hz  {} packets",
+                "  {:<16} {:<16} {} ch @ {} Hz {}  {} packets",
                 ip_text(q.ip),
                 q.stream_name,
                 q.channels,
                 q.sample_rate,
+                format_name(q.format),
                 q.packets
             );
         }
     }
     s
 }
+
+// SECTION: Stream tables
+// * Rows are numbered from 1, as in the UI and in the daemon's messages. Empty rows are left out.
+fn row_state(enabled: bool, link: &LinkState) -> String {
+    if enabled {
+        link_text(link)
+    } else {
+        "off".into()
+    }
+}
+
+fn incoming_table(state: &StateSnapshot) -> String {
+    let mut s = String::new();
+    for (r, row) in state.incoming.iter().enumerate() {
+        let Some(stream) = row.stream else {
+            continue;
+        };
+        if s.is_empty() {
+            s.push_str("\nincoming streams\n");
+        }
+        let strip = state.strips.get(usize::from(stream.strip));
+        let _ = writeln!(
+            s,
+            "  {:>2}  {:<16} from {:<15} -> strip {} {:<12} {}",
+            r + 1,
+            stream.config.stream_name.as_str(),
+            ip_text(stream.config.source_ipv4),
+            stream.strip,
+            strip.map_or("", |s| s.config.label.as_str()),
+            row_state(stream.enabled, &row.link),
+        );
+        let f = &row.facts;
+        if f.channels > 0 {
+            let _ = writeln!(
+                s,
+                "      {} Hz  {} ch  {}  {} frames/packet  lost {}  late {}",
+                f.sample_rate,
+                f.channels,
+                format_name(f.format),
+                f.frames_per_packet,
+                f.lost,
+                f.late
+            );
+        }
+        if f.wrong_rate + f.unsupported + f.bad_payload > 0 {
+            let _ = writeln!(
+                s,
+                "      refused packets: wrong rate {} ({} Hz)  unsupported {}  bad payload {}",
+                f.wrong_rate, f.sample_rate, f.unsupported, f.bad_payload
+            );
+        }
+    }
+    s
+}
+
+fn outgoing_table(state: &StateSnapshot) -> String {
+    let mut s = String::new();
+    for (r, row) in state.outgoing.iter().enumerate() {
+        let Some(stream) = row.stream else {
+            continue;
+        };
+        if s.is_empty() {
+            s.push_str("\noutgoing streams\n");
+        }
+        let bus = state.buses.get(usize::from(stream.bus));
+        let _ = writeln!(
+            s,
+            "  {:>2}  {:<16} bus {} {:<12} -> {}:{:<5} {}",
+            r + 1,
+            stream.config.stream_name.as_str(),
+            stream.bus,
+            bus.map_or("", |b| b.config.label.as_str()),
+            ip_text(stream.config.peer_ipv4),
+            stream.config.port,
+            row_state(stream.enabled, &row.link),
+        );
+        if let Some(tx) = row.tx {
+            let _ = writeln!(
+                s,
+                "      sent {} packets / {} bytes  errors {}  dropped frames {}",
+                tx.packets, tx.bytes, tx.send_errors, tx.dropped_frames
+            );
+        }
+    }
+    s
+}
+// !SECTION: Stream tables
 
 pub fn routes(state: &StateSnapshot) -> String {
     let mut s = String::new();

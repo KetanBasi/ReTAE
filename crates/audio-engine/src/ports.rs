@@ -1,8 +1,8 @@
 //! The pre-allocated port-ring pool (CLAUDE.md law 1, PLAN.md §7).
 //!
-//! * 48 `rtrb` rings of 8 ch x 4096 frames of `f32` (128 KB each, ~6 MB total), allocated
+//! * 64 `rtrb` rings of 8 ch x 4096 frames of `f32` (128 KB each, ~8 MB total), allocated
 //!   once at startup and **reused, never freed**. Attach/detach therefore never allocates
-//!   or frees on the RT thread.
+//!   or frees on the RT thread. One extra, smaller mono ring feeds the spectrum analyzer.
 //! * Rings carry *interleaved* samples (a FIFO has to keep frames in order). The channel
 //!   count of a ring is chosen per attach, so a stereo port simply holds 16 384 frames.
 //!
@@ -11,30 +11,53 @@
 //!  slots  0..16   strip inputs    device/net thread  --producer-->  ring  --consumer-->  engine
 //!  slots 16..32   bus outputs     engine  --producer-->  ring  --consumer-->  device/net thread
 //!  slots 32..48   bus recorders   engine  --producer-->  ring  --consumer-->  recorder thread
+//!  slots 48..64   bus taps        engine  --producer-->  ring  --consumer-->  network TX thread
+//!  (no slot)      analyzer        engine  --producer-->  ring  --consumer-->  control thread
 //! ```
+//!
+//! # Bus taps
+//! A tap is a copy of one bus for an outgoing stream. Any free tap ring can be pointed at any
+//! bus (`AttachBusTap`), several may point at the same one, and the bus's own device output is
+//! not involved. Order of use on the control thread:
+//! 1. `acquire_tap()`, give the consumer to the TX thread, send `AttachBusTap`.
+//! 2. Later: stop the TX thread, send `DetachBusTap`, rebuild the port with `from_parts` and
+//!    `release_tap` it. `acquire_tap` hands that ring out again only after the engine has taken
+//!    the detach (within one block), so nothing stale can slip into the next user's stream.
 // ? Why fixed directions instead of "any slot, any direction"? An `rtrb` ring is split into
 // ? exactly one Producer and one Consumer, and each half can live on only one thread. The
 // ? engine thread must own its half permanently (the command queue is `Copy`, so a half
 // ? can never be sent to it later). Fixing the direction per slot at creation time means
 // ? the engine owns the right half from the start and the control plane owns the other.
-// ? 16 + 16 + 16 = 48 = the pool size from the plan: one input per strip, one output and
-// ? one recorder per bus.
+// ? One input per strip, one output and one recorder per bus, and one tap per outgoing stream.
 
 use crate::dsp::Planar;
-use audio_types::{BusId, ENGINE_BLOCK_FRAMES, MAX_BUSES, MAX_CHANNELS, MAX_STRIPS, PortSlot};
+use audio_types::{
+    BusId, ENGINE_BLOCK_FRAMES, MAX_BUSES, MAX_CHANNELS, MAX_STRIPS, MAX_TX_STREAMS, PortSlot,
+};
+use core::sync::atomic::{AtomicBool, Ordering};
 use rtrb::{Consumer, Producer, RingBuffer};
+use std::sync::Arc;
 
 pub const INPUT_PORTS: usize = MAX_STRIPS;
 pub const OUTPUT_PORTS: usize = MAX_BUSES;
 pub const RECORDER_PORTS: usize = MAX_BUSES;
-pub const MAX_PORTS: usize = INPUT_PORTS + OUTPUT_PORTS + RECORDER_PORTS;
+pub const TAP_PORTS: usize = MAX_TX_STREAMS;
+pub const MAX_PORTS: usize = INPUT_PORTS + OUTPUT_PORTS + RECORDER_PORTS + TAP_PORTS;
 
 pub const PORT_RING_FRAMES: usize = 4096;
 /// Ring capacity in `f32` samples (not frames): 8 channels x 4096 frames.
 pub const PORT_RING_SAMPLES: usize = MAX_CHANNELS * PORT_RING_FRAMES;
+/// The analyzer ring is mono: about 340 ms at 48 kHz.
+pub const ANALYZER_RING_SAMPLES: usize = 16_384;
 
 const OUTPUT_BASE: usize = INPUT_PORTS;
 const RECORDER_BASE: usize = INPUT_PORTS + OUTPUT_PORTS;
+const TAP_BASE: usize = RECORDER_BASE + RECORDER_PORTS;
+
+/// `true` while the engine is writing into the tap ring of that index.
+// ? Written only by the RT thread (a plain atomic store: no lock, no syscall) and read by the
+// ? control thread before it reuses a released ring.
+pub(crate) type TapBusy = Arc<[AtomicBool; TAP_PORTS]>;
 
 // SECTION: Slot numbering
 /// Global slot number of the `i`-th strip-input ring.
@@ -48,6 +71,19 @@ pub const fn output_slot(i: usize) -> PortSlot {
 /// Global slot number of the recorder ring that belongs to `bus`.
 pub const fn recorder_slot(bus: BusId) -> PortSlot {
     PortSlot((RECORDER_BASE + bus.0 as usize) as u8)
+}
+
+/// Global slot number of the `i`-th bus-tap ring.
+pub const fn tap_slot(i: usize) -> PortSlot {
+    PortSlot((TAP_BASE + i) as u8)
+}
+
+/// `Some(index into the tap rings)` when `slot` is a bus-tap slot.
+pub fn tap_index(slot: PortSlot) -> Option<usize> {
+    let s = slot.0 as usize;
+    (TAP_BASE..TAP_BASE + TAP_PORTS)
+        .contains(&s)
+        .then(|| s - TAP_BASE)
 }
 
 /// `Some(index into the input rings)` when `slot` is a strip-input slot.
@@ -71,6 +107,9 @@ pub struct EnginePorts {
     pub(crate) inputs: [Consumer<f32>; INPUT_PORTS],
     pub(crate) outputs: [Producer<f32>; OUTPUT_PORTS],
     pub(crate) recorders: [Producer<f32>; RECORDER_PORTS],
+    pub(crate) taps: [Producer<f32>; TAP_PORTS],
+    pub(crate) analyzer: Producer<f32>,
+    pub(crate) tap_busy: TapBusy,
 }
 // !SECTION: Engine side (owned by MixerEngine)
 
@@ -94,6 +133,53 @@ pub struct OutputPort {
 pub struct RecorderPort {
     slot: PortSlot,
     pub consumer: Consumer<f32>,
+}
+
+/// A bus-tap ring: the network TX thread pops interleaved `f32` frames from here. The channel
+/// count is the one given in `AttachBusTap`.
+#[derive(Debug)]
+pub struct TapPort {
+    slot: PortSlot,
+    pub consumer: Consumer<f32>,
+}
+
+/// The analyzer ring: mono `f32` samples of whatever `SetAnalyzer` selected.
+#[derive(Debug)]
+pub struct AnalyzerPort {
+    consumer: Consumer<f32>,
+}
+
+impl TapPort {
+    /// Slot number to put in `EngineCommand::AttachBusTap` / `DetachBusTap`.
+    pub fn slot(&self) -> PortSlot {
+        self.slot
+    }
+
+    /// See [`InputPort::into_parts`].
+    pub fn into_parts(self) -> (PortSlot, Consumer<f32>) {
+        (self.slot, self.consumer)
+    }
+
+    pub fn from_parts(slot: PortSlot, consumer: Consumer<f32>) -> Self {
+        Self { slot, consumer }
+    }
+
+    /// Pop up to `out.len()` samples; returns how many were written into `out`.
+    pub fn pop(&mut self, out: &mut [f32]) -> usize {
+        pop_into(&mut self.consumer, out)
+    }
+}
+
+impl AnalyzerPort {
+    /// Pop up to `out.len()` samples; returns how many were written into `out`.
+    pub fn pop(&mut self, out: &mut [f32]) -> usize {
+        pop_into(&mut self.consumer, out)
+    }
+
+    /// Throw away what is queued (after changing the analyzer source, or to skip a backlog).
+    pub fn clear(&mut self) {
+        discard_all(&mut self.consumer);
+    }
 }
 
 impl InputPort {
@@ -203,6 +289,9 @@ pub struct ControlPorts {
     inputs: [Option<Producer<f32>>; INPUT_PORTS],
     outputs: [Option<Consumer<f32>>; OUTPUT_PORTS],
     recorders: [Option<Consumer<f32>>; RECORDER_PORTS],
+    taps: [Option<Consumer<f32>>; TAP_PORTS],
+    analyzer: Option<Consumer<f32>>,
+    tap_busy: TapBusy,
 }
 
 impl ControlPorts {
@@ -266,8 +355,56 @@ impl ControlPorts {
         }
     }
 
+    /// Take the lowest bus-tap ring that is free **and** no longer written by the engine, emptied.
+    /// `None` when all are in use. A ring released a moment ago becomes available once the
+    /// engine has processed its `DetachBusTap`, so try again after a block if needed.
+    pub fn acquire_tap(&mut self) -> Option<TapPort> {
+        let busy = &self.tap_busy;
+        // ? `Acquire` pairs with the engine's `Release` store: once we see `false`, we also see
+        // ? everything the engine wrote before it, so the drain below really empties the ring.
+        let (i, mut consumer) = self
+            .taps
+            .iter_mut()
+            .enumerate()
+            .filter(|(i, _)| !busy[*i].load(Ordering::Acquire))
+            .find_map(|(i, c)| c.take().map(|c| (i, c)))?;
+        discard_all(&mut consumer);
+        Some(TapPort {
+            slot: tap_slot(i),
+            consumer,
+        })
+    }
+
+    /// Return a tap ring. Send `DetachBusTap` for its slot before (or right after) this.
+    pub fn release_tap(&mut self, mut port: TapPort) {
+        discard_all(&mut port.consumer);
+        if let Some(i) = tap_index(port.slot) {
+            self.taps[i] = Some(port.consumer);
+        }
+    }
+
+    /// `true` once the engine is not writing into this tap ring.
+    pub fn tap_quiet(&self, slot: PortSlot) -> bool {
+        tap_index(slot).is_some_and(|i| !self.tap_busy[i].load(Ordering::Acquire))
+    }
+
+    /// Take the (single) analyzer ring.
+    pub fn acquire_analyzer(&mut self) -> Option<AnalyzerPort> {
+        self.analyzer
+            .take()
+            .map(|consumer| AnalyzerPort { consumer })
+    }
+
+    pub fn release_analyzer(&mut self, mut port: AnalyzerPort) {
+        port.clear();
+        self.analyzer = Some(port.consumer);
+    }
+
     pub fn free_inputs(&self) -> usize {
         self.inputs.iter().filter(|p| p.is_some()).count()
+    }
+    pub fn free_taps(&self) -> usize {
+        self.taps.iter().filter(|c| c.is_some()).count()
     }
     pub fn free_outputs(&self) -> usize {
         self.outputs.iter().filter(|p| p.is_some()).count()
@@ -276,7 +413,7 @@ impl ControlPorts {
 // !SECTION: Control side (device / net / recorder threads)
 
 // SECTION: Pool construction
-/// Allocate all 48 rings. Control thread only, once, at startup.
+/// Allocate all rings. Control thread only, once, at startup.
 pub fn create_port_pool() -> (EnginePorts, ControlPorts) {
     let mut in_tx = Vec::with_capacity(INPUT_PORTS);
     let mut in_rx = Vec::with_capacity(INPUT_PORTS);
@@ -299,16 +436,31 @@ pub fn create_port_pool() -> (EnginePorts, ControlPorts) {
         rec_tx.push(p);
         rec_rx.push(Some(c));
     }
+    let mut tap_tx = Vec::with_capacity(TAP_PORTS);
+    let mut tap_rx = Vec::with_capacity(TAP_PORTS);
+    for _ in 0..TAP_PORTS {
+        let (p, c) = RingBuffer::new(PORT_RING_SAMPLES);
+        tap_tx.push(p);
+        tap_rx.push(Some(c));
+    }
+    let (analyzer_tx, analyzer_rx) = RingBuffer::new(ANALYZER_RING_SAMPLES);
+    let tap_busy: TapBusy = Arc::new(core::array::from_fn(|_| AtomicBool::new(false)));
     (
         EnginePorts {
             inputs: into_array(in_rx),
             outputs: into_array(out_tx),
             recorders: into_array(rec_tx),
+            taps: into_array(tap_tx),
+            analyzer: analyzer_tx,
+            tap_busy: Arc::clone(&tap_busy),
         },
         ControlPorts {
             inputs: into_array(in_tx),
             outputs: into_array(out_rx),
             recorders: into_array(rec_rx),
+            taps: into_array(tap_rx),
+            analyzer: Some(analyzer_rx),
+            tap_busy,
         },
     )
 }
@@ -464,6 +616,72 @@ pub(crate) fn write_interleaved(
     interleave(src, channels, frames, &mut tmp[..n]);
     prod.push_entire_slice(&tmp[..n]).is_ok()
 }
+
+/// Like [`write_interleaved`], but the ring carries `channels` channels while only the first
+/// `have` rows of `src` hold audio: the remaining channels are written as silence.
+// ? The rows beyond `have` still contain whatever an earlier, wider user left there.
+pub(crate) fn write_interleaved_padded(
+    prod: &mut Producer<f32>,
+    src: &Planar,
+    have: usize,
+    channels: usize,
+    frames: usize,
+    tmp: &mut InterleaveBuf,
+) -> bool {
+    let channels = channels.clamp(1, MAX_CHANNELS);
+    if have >= channels {
+        return write_interleaved(prod, src, channels, frames, tmp);
+    }
+    let frames = frames.min(ENGINE_BLOCK_FRAMES);
+    let n = frames * channels;
+    if prod.slots() < n {
+        return false;
+    }
+    for (f, frame) in tmp[..n].chunks_exact_mut(channels).enumerate() {
+        for (c, v) in frame.iter_mut().enumerate() {
+            *v = if c < have { src[c][f] } else { 0.0 };
+        }
+    }
+    prod.push_entire_slice(&tmp[..n]).is_ok()
+}
+
+/// Append the mono mix (average) of the first `channels` rows of `src` to the ring;
+/// `channels == 0` appends silence. A block that does not fit is dropped whole.
+pub(crate) fn write_mono_mix(
+    prod: &mut Producer<f32>,
+    src: &Planar,
+    channels: usize,
+    frames: usize,
+    tmp: &mut InterleaveBuf,
+) {
+    let frames = frames.min(ENGINE_BLOCK_FRAMES);
+    if prod.slots() < frames {
+        return;
+    }
+    let mono = &mut tmp[..frames];
+    mono.fill(0.0);
+    let channels = channels.min(MAX_CHANNELS);
+    let scale = 1.0 / channels.max(1) as f32;
+    for row in src.iter().take(channels) {
+        for (m, &v) in mono.iter_mut().zip(&row[..frames]) {
+            *m += v * scale;
+        }
+    }
+    // ? Cannot fail: the room was checked above and this thread is the only producer.
+    let _ = prod.push_entire_slice(mono);
+}
+
+/// Make the ring's fill a whole number of `channels`-sample frames by appending zeros.
+/// Returns `false` when there is no room for them yet.
+// ? A reused ring may have been left mid-frame by its previous user. `slots()` can only grow
+// ? while we look at it (the consumer reads whole frames of the new width), and what it reads
+// ? does not change the fill modulo `channels`, so this stays correct with a live consumer.
+pub(crate) fn align_to_frames(prod: &mut Producer<f32>, channels: usize) -> bool {
+    let channels = channels.clamp(1, MAX_CHANNELS);
+    let fill = prod.buffer().capacity() - prod.slots();
+    let pad = (channels - fill % channels) % channels;
+    pad == 0 || prod.push_entire_slice(&[0.0; MAX_CHANNELS][..pad]).is_ok()
+}
 // !SECTION: RT-side ring I/O
 
 #[cfg(test)]
@@ -472,12 +690,13 @@ mod tests {
     use audio_types::ENGINE_BLOCK_FRAMES;
 
     #[test]
-    fn pool_has_48_rings_and_the_documented_size() {
-        assert_eq!(MAX_PORTS, 48);
+    fn pool_has_64_rings_and_the_documented_size() {
+        assert_eq!(MAX_PORTS, 64);
         assert_eq!(PORT_RING_SAMPLES * core::mem::size_of::<f32>(), 128 * 1024);
         let (_engine, mut ctl) = create_port_pool();
         assert_eq!(ctl.free_inputs(), 16);
         assert_eq!(ctl.free_outputs(), 16);
+        assert_eq!(ctl.free_taps(), 16);
         // 16 inputs can all be taken, the 17th fails.
         let held: Vec<_> = (0..16).map(|_| ctl.acquire_input().unwrap()).collect();
         assert!(ctl.acquire_input().is_none());
@@ -494,6 +713,95 @@ mod tests {
         assert_eq!(output_index(recorder_slot(BusId(0))), None);
         assert_eq!(recorder_slot(BusId(15)).0, 47);
         assert_eq!(output_index(PortSlot(48)), None);
+        assert_eq!(tap_slot(0).0, 48);
+        assert_eq!(tap_slot(15).0, 63);
+        assert_eq!(tap_index(tap_slot(9)), Some(9));
+        assert_eq!(tap_index(recorder_slot(BusId(15))), None);
+        assert_eq!(tap_index(PortSlot(64)), None);
+        assert_eq!(input_index(tap_slot(0)), None);
+        assert_eq!(output_index(tap_slot(0)), None);
+    }
+
+    #[test]
+    fn tap_rings_are_handed_out_once_and_only_when_the_engine_is_done() {
+        let (engine, mut ctl) = create_port_pool();
+        let held: Vec<_> = (0..16).map(|_| ctl.acquire_tap().unwrap()).collect();
+        assert!(ctl.acquire_tap().is_none());
+        let slots: Vec<u8> = held.iter().map(|p| p.slot().0).collect();
+        assert_eq!(slots, (48..64).collect::<Vec<u8>>());
+        let mut held = held.into_iter();
+        let first = held.next().unwrap();
+        // The engine is still writing into this ring: released, but not handed out again.
+        engine.tap_busy[0].store(true, Ordering::Release);
+        assert!(!ctl.tap_quiet(first.slot()));
+        ctl.release_tap(first);
+        assert!(ctl.acquire_tap().is_none());
+        engine.tap_busy[0].store(false, Ordering::Release);
+        assert!(ctl.tap_quiet(tap_slot(0)));
+        assert_eq!(ctl.acquire_tap().unwrap().slot(), tap_slot(0));
+        assert!(!ctl.tap_quiet(input_slot(0)), "not a tap slot");
+    }
+
+    #[test]
+    fn a_reacquired_tap_ring_is_empty() {
+        let (mut engine, mut ctl) = create_port_pool();
+        let port = ctl.acquire_tap().unwrap();
+        ctl.release_tap(port);
+        // Written after the release (the detach had not reached the engine yet).
+        engine.taps[0].push_entire_slice(&[1.0; 7]).unwrap();
+        let mut port = ctl.acquire_tap().unwrap();
+        assert_eq!(port.pop(&mut [0.0; 16]), 0);
+    }
+
+    #[test]
+    fn alignment_pads_to_a_whole_frame() {
+        let (mut prod, mut cons) = RingBuffer::<f32>::new(32);
+        assert!(align_to_frames(&mut prod, 6));
+        assert_eq!(cons.slots(), 0, "an empty ring needs no padding");
+        prod.push_entire_slice(&[1.0; 5]).unwrap();
+        assert!(align_to_frames(&mut prod, 4));
+        assert_eq!(cons.slots(), 8);
+        assert!(align_to_frames(&mut prod, 4));
+        assert_eq!(cons.slots(), 8);
+        // No room for the padding: say so instead of writing half of it.
+        prod.push_entire_slice(&[1.0; 23]).unwrap();
+        // ? 31 of 32 used, and 6-channel frames would need 5 more samples.
+        assert!(!align_to_frames(&mut prod, 6));
+        assert_eq!(cons.slots(), 31);
+        cons.read_chunk(31).unwrap().commit_all();
+    }
+
+    #[test]
+    fn padded_writes_zero_the_channels_the_source_does_not_have() {
+        let (mut prod, mut cons) = RingBuffer::<f32>::new(64);
+        let mut tmp = [0.0; INTERLEAVE_SAMPLES];
+        let src = [[7.0; ENGINE_BLOCK_FRAMES]; MAX_CHANNELS];
+        assert!(write_interleaved_padded(&mut prod, &src, 2, 4, 2, &mut tmp));
+        let mut got = [9.0; 8];
+        cons.pop_entire_slice(&mut got).unwrap();
+        assert_eq!(got, [7.0, 7.0, 0.0, 0.0, 7.0, 7.0, 0.0, 0.0]);
+        // Fewer tap channels than the source: just the first ones.
+        assert!(write_interleaved_padded(&mut prod, &src, 8, 1, 3, &mut tmp));
+        assert_eq!(cons.slots(), 3);
+    }
+
+    #[test]
+    fn mono_mix_averages_and_drops_whole_blocks() {
+        let (mut prod, mut cons) = RingBuffer::<f32>::new(10);
+        let mut tmp = [0.0; INTERLEAVE_SAMPLES];
+        let mut src = [[9.0; ENGINE_BLOCK_FRAMES]; MAX_CHANNELS];
+        src[0].fill(0.2);
+        src[1].fill(0.6);
+        write_mono_mix(&mut prod, &src, 2, 4, &mut tmp);
+        write_mono_mix(&mut prod, &src, 0, 4, &mut tmp);
+        write_mono_mix(&mut prod, &src, 2, 4, &mut tmp); // only 2 slots left
+        let mut got = [9.0; 8];
+        cons.pop_entire_slice(&mut got).unwrap();
+        for v in &got[..4] {
+            assert!((v - 0.4).abs() < 1.0e-6);
+        }
+        assert_eq!(got[4..], [0.0; 4], "silence, not the stale rows");
+        assert_eq!(cons.slots(), 0, "the third block was dropped whole");
     }
 
     #[test]

@@ -32,6 +32,9 @@ use rtrb::Producer;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
+/// The "data format" code of an Opus stream. PCM streams use the `VbanDataType` byte (0..=7).
+pub const FORMAT_OPUS: u8 = 0xF0;
+
 /// Everything the control thread / UI may want to know about one stream. Written only by the
 /// RX thread; all loads and stores are `Relaxed`.
 #[derive(Default)]
@@ -60,7 +63,7 @@ pub struct StreamCounters {
     pub sample_rate: AtomicU32,
     pub channels: AtomicU32,
     pub frames_per_packet: AtomicU32,
-    /// `VbanDataType` byte, or 0xF0 for Opus.
+    /// `VbanDataType` byte, or [`FORMAT_OPUS`].
     pub format: AtomicU32,
     /// f32 bits: the jitter target for this stream. The control plane sends it to the engine
     /// as `ClockDomain::External { target_ms }`.
@@ -476,9 +479,12 @@ impl StreamRx {
         self.counters
             .frames_per_packet
             .store(frames as u32, Relaxed);
-        self.counters
-            .format
-            .store(if is_opus { 0xF0 } else { h.data_type as u32 }, Relaxed);
+        let format = if is_opus {
+            FORMAT_OPUS
+        } else {
+            h.data_type as u8
+        };
+        self.counters.format.store(u32::from(format), Relaxed);
 
         let out_ch = self.fifo.channels();
         packet::map_channels(

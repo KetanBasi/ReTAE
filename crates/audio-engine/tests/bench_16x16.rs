@@ -9,18 +9,37 @@ mod common;
 
 use audio_engine::{EngineHandles, create_engine};
 use audio_types::{
-    BusId, ClockDomain, Compressor, ENGINE_BLOCK_FRAMES, EngineCommand as C, EqBand, Gate,
-    RouteSend, StripDsp, StripId,
+    BusId, ClockDomain, Compressor, ENGINE_BLOCK_FRAMES, EQ_BANDS, EngineCommand as C, EqBand,
+    EqKind, Gate, Intellipan, RouteSend, StripDsp, StripId, default_eq,
 };
-use common::{BLOCK, sine};
+use common::{BLOCK, band, bus_eq_commands, dsp_commands, sine, three_bands};
 use std::time::Instant;
 
-/// Worst-case configuration: 256 enabled sends (half pre-fader), gate + 3-band EQ +
-/// compressor on every strip, 3-band EQ on every bus, and every bus also recorded.
+/// All twelve slots on; with `dynamic` every bell and shelf also follows the level.
+fn twelve_bands(dynamic: bool) -> [EqBand; EQ_BANDS] {
+    let mut eq = default_eq();
+    for (slot, b) in eq.iter_mut().enumerate() {
+        let gain = if slot % 2 == 0 { 2.0 } else { -2.0 };
+        *b = band(slot, b.kind, b.freq_hz, gain, 1.0);
+        if dynamic {
+            b.threshold_db = -40.0;
+            b.range_db = -6.0;
+        }
+    }
+    // Two cuts, so that not every slot is a bell.
+    eq[3] = band(3, EqKind::LowCut, 30.0, 0.0, 0.707);
+    eq[11] = band(11, EqKind::HighCut, 18_000.0, 0.0, 0.707);
+    eq
+}
+
+/// Worst-case configuration: 256 enabled sends (half pre-fader), gate + EQ + compressor on every
+/// strip, EQ on every bus, and every bus also recorded. `eqs` is `(strip EQ, bus EQ)`.
 ///
 /// With `external` every strip is additionally on an external clock (drift adapter in the path).
 fn build_full_rig(
     external: bool,
+    eqs: ([EqBand; EQ_BANDS], [EqBand; EQ_BANDS]),
+    fx: Intellipan,
 ) -> (
     audio_engine::MixerEngine,
     Vec<audio_engine::InputPort>,
@@ -40,26 +59,7 @@ fn build_full_rig(
             attack_ms: 2.0,
             release_ms: 80.0,
         },
-        eq: [
-            EqBand {
-                enabled: true,
-                freq_hz: 120.0,
-                gain_db: 3.0,
-                q: 0.707,
-            },
-            EqBand {
-                enabled: true,
-                freq_hz: 1500.0,
-                gain_db: -4.0,
-                q: 1.2,
-            },
-            EqBand {
-                enabled: true,
-                freq_hz: 7000.0,
-                gain_db: 2.5,
-                q: 0.707,
-            },
-        ],
+        eq: eqs.0,
         comp: Compressor {
             enabled: true,
             threshold_db: -24.0,
@@ -68,27 +68,10 @@ fn build_full_rig(
             release_ms: 100.0,
             makeup_db: 3.0,
         },
+        // The limiter runs in the bench too: it is part of the cost of a strip.
+        limit_db: -1.0,
+        ..StripDsp::default()
     };
-    let bus_eq = [
-        EqBand {
-            enabled: true,
-            freq_hz: 100.0,
-            gain_db: 2.0,
-            q: 0.707,
-        },
-        EqBand {
-            enabled: true,
-            freq_hz: 2000.0,
-            gain_db: -2.0,
-            q: 1.0,
-        },
-        EqBand {
-            enabled: true,
-            freq_hz: 9000.0,
-            gain_db: 1.5,
-            q: 0.707,
-        },
-    ];
     let mut ins = Vec::new();
     let mut outs = Vec::new();
     let mut recs = Vec::new();
@@ -101,16 +84,19 @@ fn build_full_rig(
                 channels: 2,
             })
             .unwrap();
-        commands
-            .push(C::SetStripDsp {
-                strip: StripId(i),
-                dsp,
-            })
-            .unwrap();
+        for c in dsp_commands(i, &dsp) {
+            commands.push(c).unwrap();
+        }
         commands
             .push(C::SetStripPan {
                 strip: StripId(i),
                 pan: (i as f32 - 7.5) / 8.0,
+            })
+            .unwrap();
+        commands
+            .push(C::SetStripFx {
+                strip: StripId(i),
+                fx,
             })
             .unwrap();
         if external {
@@ -133,12 +119,9 @@ fn build_full_rig(
                 channels: 2,
             })
             .unwrap();
-        commands
-            .push(C::SetBusEq {
-                bus: BusId(j),
-                eq: bus_eq,
-            })
-            .unwrap();
+        for c in bus_eq_commands(j, &eqs.1) {
+            commands.push(c).unwrap();
+        }
         commands
             .push(C::SetBusRecord {
                 bus: BusId(j),
@@ -148,7 +131,10 @@ fn build_full_rig(
         outs.push(p);
         recs.push(ports.acquire_recorder(BusId(j)).unwrap());
     }
-    engine.process_block(BLOCK); // apply attaches + bus config (queue holds 1024)
+    // ? At most `MAX_COMMANDS_PER_BLOCK` (256) are applied per block; the rest follow in order.
+    for _ in 0..4 {
+        engine.process_block(BLOCK); // apply attaches + DSP + bus config
+    }
     for i in 0..16u8 {
         for j in 0..16u8 {
             // 1/16 per send keeps the sum around full scale instead of clipping.
@@ -166,7 +152,7 @@ fn build_full_rig(
                 .unwrap();
         }
         if i % 4 == 3 {
-            engine.process_block(BLOCK); // keep the 1024-slot queue from filling
+            engine.process_block(BLOCK); // keep the command queue from filling
         }
     }
     engine.process_block(BLOCK);
@@ -274,7 +260,13 @@ fn best_of(
 
 #[test]
 fn full_16x16_stays_under_the_block_budget() {
-    let (mut engine, mut ins, mut outs, mut recs) = build_full_rig(false);
+    // The budget configuration: three enabled bands on every strip and every bus.
+    let three = (
+        three_bands((120.0, 3.0), (1500.0, -4.0), (7000.0, 2.5)),
+        three_bands((100.0, 2.0), (2000.0, -2.0), (9000.0, 1.5)),
+    );
+    let (mut engine, mut ins, mut outs, mut recs) =
+        build_full_rig(false, three, Intellipan::NEUTRAL);
     let loud = |i: usize| sine(2, 0.25, 220.0 * (1.0 + i as f32 * 0.37), 0, BLOCK);
     let budget_us = BLOCK as f64 / 48_000.0 * 1.0e6;
 
@@ -308,7 +300,8 @@ fn full_16x16_stays_under_the_block_budget() {
     // S2: the same worst case with a drift adapter (FIFO -> cubic resampler -> controller) in
     // front of EVERY strip, i.e. 16 non-master endpoints. Same test function, run after the
     // phases above, so that nothing else competes for the CPU while timing.
-    let (mut engine, mut ins, mut outs, mut recs) = build_full_rig(true);
+    let (mut engine, mut ins, mut outs, mut recs) =
+        build_full_rig(true, three, Intellipan::NEUTRAL);
     run_phase(
         &mut engine,
         &mut ins,
@@ -323,6 +316,60 @@ fn full_16x16_stays_under_the_block_budget() {
         drift.median - s.median,
         (drift.median - s.median) / 16.0,
         drift.median / budget_us * 100.0
+    );
+
+    // The heaviest EQ there is: every slot of all 32 chains. Printed, not part of the budget.
+    for (label, dynamic) in [("12 band", false), ("12 dyn", true)] {
+        let eqs = (twelve_bands(dynamic), twelve_bands(dynamic));
+        let (mut engine, mut ins, mut outs, mut recs) =
+            build_full_rig(false, eqs, Intellipan::NEUTRAL);
+        run_phase(
+            &mut engine,
+            &mut ins,
+            &mut outs,
+            &mut recs,
+            WARMUP_BLOCKS,
+            loud,
+        );
+        let heavy = best_of(&mut engine, &mut ins, &mut outs, &mut recs, label, loud);
+        println!(
+            "              = {:.2} % of one core ({:+.1} µs over 3 bands)",
+            heavy.median / budget_us * 100.0,
+            heavy.median - s.median
+        );
+    }
+
+    // IntelliPan at full tilt on all 16 strips (tilt + echo + chorus). Printed, not budgeted.
+    let all_on = Intellipan {
+        bright: 1.0,
+        echo: 1.0,
+        mod_rate: 0.7,
+        mod_depth: 1.0,
+        mod_bass: 1.0,
+        mod_bass_hz: 1000.0,
+    };
+    let (mut engine, mut ins, mut outs, mut recs) = build_full_rig(false, three, all_on);
+    run_phase(
+        &mut engine,
+        &mut ins,
+        &mut outs,
+        &mut recs,
+        WARMUP_BLOCKS,
+        loud,
+    );
+    let fx = best_of(
+        &mut engine,
+        &mut ins,
+        &mut outs,
+        &mut recs,
+        "intellipan",
+        loud,
+    );
+    println!(
+        "              = {:.2} % of one core ({:+.1} µs over the neutral case, {:.2} µs per strip)",
+        fx.median / budget_us * 100.0,
+        fx.median - s.median,
+        (fx.median - s.median) / 16.0
     );
 
     // ? All results are only *asserted* in release builds; in debug they are just printed.

@@ -2,12 +2,18 @@
 //!
 //! The cards are a view over the same strips and buses Expert mode shows. Each card owns one strip
 //! and one bus that it finds by label ("Simple send", "Simple receive"), or takes from the first
-//! free ones. Switching to Expert shows exactly what the cards built.
+//! free ones. The network side is a row of a stream table: the outgoing row of the send bus, the
+//! incoming row of the receive strip. Switching to Expert shows exactly what the cards built.
 
 use crate::strips::lan_targets;
+use crate::theme;
 use crate::view::{Ctx, PRESETS, describe_source, parse_ipv4, preset_name};
+use crate::widgets::ShowSnapped as _;
 use crate::widgets::{self, db_text};
-use app_core::types::{Command, LinkState, StateSnapshot};
+use app_core::types::{
+    Command, IncomingState, IncomingStream, LinkState, OutgoingState, OutgoingStream,
+    SeenSenderState, StateSnapshot,
+};
 use audio_types::{
     FixedStr, LanRxConfig, LanTxConfig, NetworkBufferPreset, ProcessLoopbackMode, RouteSend,
     SinkEndpoint, SourceEndpoint,
@@ -25,12 +31,23 @@ pub fn find_strip(snap: &StateSnapshot, label: &str) -> Option<u8> {
         .strips
         .iter()
         .position(|s| s.config.label.as_str() == label);
-    let free = || {
-        snap.strips
-            .iter()
-            .position(|s| s.config.source == SourceEndpoint::Unassigned)
-    };
-    by_label.or_else(free).and_then(|i| u8::try_from(i).ok())
+    by_label
+        .and_then(|i| u8::try_from(i).ok())
+        .or_else(|| free_strip(snap))
+}
+
+/// The first strip nothing uses: no source of its own and no stream row pointing at it (even a
+/// switched-off one).
+pub fn free_strip(snap: &StateSnapshot) -> Option<u8> {
+    let i = snap.strips.iter().enumerate().position(|(i, s)| {
+        s.config.source == SourceEndpoint::Unassigned
+            && s.network_in.is_none()
+            && !snap
+                .incoming
+                .iter()
+                .any(|r| r.stream.is_some_and(|t| usize::from(t.strip) == i))
+    })?;
+    u8::try_from(i).ok()
 }
 
 pub fn find_bus(snap: &StateSnapshot, label: &str) -> Option<u8> {
@@ -38,15 +55,60 @@ pub fn find_bus(snap: &StateSnapshot, label: &str) -> Option<u8> {
         .buses
         .iter()
         .position(|b| b.config.label.as_str() == label);
-    let free = || {
-        snap.buses
-            .iter()
-            .position(|b| b.config.sink == SinkEndpoint::Unassigned)
-    };
-    by_label.or_else(free).and_then(|i| u8::try_from(i).ok())
+    by_label
+        .and_then(|i| u8::try_from(i).ok())
+        .or_else(|| free_bus(snap))
 }
 
-/// Both the strip's source and the bus's sink are set and the send between them is on.
+/// The first bus nobody listens to: no device and no outgoing row.
+pub fn free_bus(snap: &StateSnapshot) -> Option<u8> {
+    let i = snap.buses.iter().enumerate().position(|(i, b)| {
+        b.config.sink == SinkEndpoint::Unassigned
+            && !snap
+                .outgoing
+                .iter()
+                .any(|r| r.stream.is_some_and(|t| usize::from(t.bus) == i))
+    })?;
+    u8::try_from(i).ok()
+}
+
+/// The incoming row of `strip`: an enabled one if there is one.
+pub fn incoming_row(snap: &StateSnapshot, strip: u8) -> Option<(u8, &IncomingState)> {
+    let of_strip = |enabled_only: bool| {
+        (0_u8..).zip(&snap.incoming).find(move |(_, r)| {
+            r.stream
+                .is_some_and(|s| s.strip == strip && (s.enabled || !enabled_only))
+        })
+    };
+    of_strip(true).or_else(|| of_strip(false))
+}
+
+/// The outgoing row of `bus`: an enabled one if there is one.
+pub fn outgoing_row(snap: &StateSnapshot, bus: u8) -> Option<(u8, &OutgoingState)> {
+    let of_bus = |enabled_only: bool| {
+        (0_u8..).zip(&snap.outgoing).find(move |(_, r)| {
+            r.stream
+                .is_some_and(|s| s.bus == bus && (s.enabled || !enabled_only))
+        })
+    };
+    of_bus(true).or_else(|| of_bus(false))
+}
+
+pub fn free_incoming_row(snap: &StateSnapshot) -> Option<u8> {
+    (0_u8..)
+        .zip(&snap.incoming)
+        .find(|(_, r)| r.stream.is_none())
+        .map(|(i, _)| i)
+}
+
+pub fn free_outgoing_row(snap: &StateSnapshot) -> Option<u8> {
+    (0_u8..)
+        .zip(&snap.outgoing)
+        .find(|(_, r)| r.stream.is_none())
+        .map(|(i, _)| i)
+}
+
+/// Something feeds the strip, something listens to the bus, and the send between them is on.
 pub fn is_connected(snap: &StateSnapshot, strip: u8, bus: u8) -> bool {
     let (Some(s), Some(b)) = (
         snap.strips.get(usize::from(strip)),
@@ -54,19 +116,22 @@ pub fn is_connected(snap: &StateSnapshot, strip: u8, bus: u8) -> bool {
     ) else {
         return false;
     };
-    s.config.source != SourceEndpoint::Unassigned
-        && b.config.sink != SinkEndpoint::Unassigned
-        && s.config.sends[usize::from(bus)].enabled
+    let fed = s.config.source != SourceEndpoint::Unassigned
+        || incoming_row(snap, strip).is_some_and(|(_, r)| r.stream.is_some_and(|x| x.enabled));
+    let heard = b.config.sink != SinkEndpoint::Unassigned
+        || outgoing_row(snap, bus).is_some_and(|(_, r)| r.stream.is_some_and(|x| x.enabled));
+    fed && heard && s.config.sends[usize::from(bus)].enabled
 }
 
 pub fn connect_plan(
     strip: u8,
     bus: u8,
     label: &str,
-    source: SourceEndpoint,
-    source_channels: u8,
-    sink: SinkEndpoint,
-    sink_channels: u8,
+    // Each end with its channel count.
+    (source, source_channels): (SourceEndpoint, u8),
+    (sink, sink_channels): (SinkEndpoint, u8),
+    // The `SetIncoming` or `SetOutgoing` that is the card's network side.
+    row: Command,
 ) -> Vec<Command> {
     vec![
         Command::StripLabel {
@@ -87,6 +152,7 @@ pub fn connect_plan(
             sink,
             channels: sink_channels,
         },
+        row,
         Command::Route {
             strip,
             bus,
@@ -229,38 +295,44 @@ pub fn receive_outputs(
     v
 }
 
-/// Streams the Receive card can listen to: what arrived and was not assigned, then "any sender".
+fn stream_label(name: &str, ip: [u8; 4]) -> String {
+    format!("{name} from {}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
+}
+
+/// A running row already receives this sender. The daemon forgets a heard sender only after a
+/// while, so one that was just taken is still in `seen_senders`.
+pub fn is_received(snap: &StateSnapshot, sender: &SeenSenderState) -> bool {
+    snap.incoming.iter().any(|r| {
+        r.link == LinkState::Running
+            && r.stream.is_some_and(|x| {
+                x.config.source_ipv4 == sender.ip
+                    && x.config.stream_name.as_str() == sender.stream_name
+            })
+    })
+}
+
+/// Streams the Receive card can listen to: only what has actually been heard, because a stream
+/// row must name its sender.
 pub fn receive_streams(
     snap: &StateSnapshot,
     buffer: NetworkBufferPreset,
 ) -> Vec<(String, LanRxConfig, u8)> {
-    let mut v = Vec::new();
-    for s in &snap.seen_senders {
-        v.push((
-            format!(
-                "{} from {}.{}.{}.{}",
-                s.stream_name, s.ip[0], s.ip[1], s.ip[2], s.ip[3]
-            ),
-            LanRxConfig {
-                source_ipv4: s.ip,
-                stream_name: FixedStr::from_str_trunc(&s.stream_name),
-                buffer,
-                adaptive: true,
-            },
-            u8::try_from(s.channels).unwrap_or(2).clamp(1, 8),
-        ));
-    }
-    v.push((
-        "Any sender, stream \"Stream1\"".to_owned(),
-        LanRxConfig {
-            source_ipv4: [0, 0, 0, 0],
-            stream_name: FixedStr::from_str_trunc("Stream1"),
-            buffer,
-            adaptive: true,
-        },
-        2,
-    ));
-    v
+    snap.seen_senders
+        .iter()
+        .filter(|s| s.ip != [0; 4] && !is_received(snap, s))
+        .map(|s| {
+            (
+                stream_label(&s.stream_name, s.ip),
+                LanRxConfig {
+                    source_ipv4: s.ip,
+                    stream_name: FixedStr::from_str_trunc(&s.stream_name),
+                    buffer,
+                    adaptive: true,
+                },
+                u8::try_from(s.channels).unwrap_or(2).clamp(1, 8),
+            )
+        })
+        .collect()
 }
 // !SECTION: Planning (pure)
 
@@ -268,18 +340,20 @@ pub fn receive_streams(
 pub fn simple(ui: &mut Ui, cx: &mut Ctx<'_>) {
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
-        .show(ui, |ui| {
+        .show_snapped(ui, |ui| {
             // ? Stacked, not side by side: `horizontal_wrapped` put the second card at a stray x/y
             // ? offset and clipped it at the window edge (seen in a real window, not in kittest).
-            card(ui, cx.narrow, |ui| send_card(ui, cx));
+            // The same two tints as the outgoing and incoming tables of the Network view.
+            card(ui, cx.narrow, theme::BUS_BG, |ui| send_card(ui, cx));
             ui.add_space(8.0);
-            card(ui, cx.narrow, |ui| receive_card(ui, cx));
+            card(ui, cx.narrow, theme::STRIP_BG, |ui| receive_card(ui, cx));
         });
 }
 
-fn card(ui: &mut Ui, narrow: bool, add: impl FnOnce(&mut Ui)) {
+fn card(ui: &mut Ui, narrow: bool, fill: Color32, add: impl FnOnce(&mut Ui)) {
     let w = (ui.available_width() - 12.0).clamp(200.0, if narrow { f32::MAX } else { 560.0 });
     egui::Frame::group(ui.style())
+        .fill(fill)
         .inner_margin(12.0)
         .show(ui, |ui| {
             ui.set_width(w - 30.0);
@@ -288,15 +362,15 @@ fn card(ui: &mut Ui, narrow: bool, add: impl FnOnce(&mut Ui)) {
 }
 
 fn pick(ui: &mut Ui, id: &str, labels: &[String], index: &mut usize) {
+    pick_or(ui, id, labels, index, "(nothing available)");
+}
+
+/// [`pick`] with its own words for an empty list.
+fn pick_or(ui: &mut Ui, id: &str, labels: &[String], index: &mut usize, empty: &str) {
     *index = (*index).min(labels.len().saturating_sub(1));
     ComboBox::from_id_salt(id)
         .width(ui.available_width().min(320.0))
-        .selected_text(
-            labels
-                .get(*index)
-                .cloned()
-                .unwrap_or_else(|| "(nothing available)".into()),
-        )
+        .selected_text(labels.get(*index).cloned().unwrap_or_else(|| empty.into()))
         .show_ui(ui, |ui| {
             for (i, l) in labels.iter().enumerate() {
                 ui.selectable_value(index, i, l);
@@ -360,6 +434,12 @@ fn send_card(ui: &mut Ui, cx: &mut Ctx<'_>) {
         widgets::name(&b, WidgetType::Button, "Disconnect send");
         if b.clicked() {
             cx.out.commands.extend(disconnect_plan(strip, bus));
+            if let Some((index, _)) = outgoing_row(cx.snap, bus) {
+                cx.out.commands.push(Command::SetOutgoing {
+                    index,
+                    stream: None,
+                });
+            }
         }
         status(ui, cx, strip, bus);
     } else {
@@ -378,14 +458,33 @@ fn send_card(ui: &mut Ui, cx: &mut Ctx<'_>) {
                 (None, _) => cx.out.say("nothing to send: no input is available"),
                 (_, None) => cx.out.say("the receiver address is not an IPv4 address"),
                 (Some((_, src, ch)), Some((peer, port))) => {
-                    let sink = SinkEndpoint::LanOut(LanTxConfig {
-                        peer_ipv4: peer,
-                        port,
-                        ..LanTxConfig::default()
-                    });
-                    cx.out
-                        .commands
-                        .extend(connect_plan(strip, bus, SEND_LABEL, *src, *ch, sink, 2));
+                    let index = outgoing_row(cx.snap, bus)
+                        .map(|(i, _)| i)
+                        .or_else(|| free_outgoing_row(cx.snap));
+                    let Some(index) = index else {
+                        cx.out.say("every outgoing stream row is in use");
+                        return;
+                    };
+                    let row = Command::SetOutgoing {
+                        index,
+                        stream: Some(OutgoingStream {
+                            enabled: true,
+                            bus,
+                            config: LanTxConfig {
+                                peer_ipv4: peer,
+                                port,
+                                ..LanTxConfig::default()
+                            },
+                        }),
+                    };
+                    cx.out.commands.extend(connect_plan(
+                        strip,
+                        bus,
+                        SEND_LABEL,
+                        (*src, *ch),
+                        (SinkEndpoint::Unassigned, 2),
+                        row,
+                    ));
                 }
             }
         }
@@ -407,12 +506,45 @@ fn receive_card(ui: &mut Ui, cx: &mut Ctx<'_>) {
     ui.add_space(6.0);
     ui.label("Listen to");
     let streams = receive_streams(cx.snap, cx.view.simple.recv_buffer);
-    let labels: Vec<String> = streams.iter().map(|s| s.0.clone()).collect();
-    let mut idx = cx.view.simple.recv_stream;
+    // ? A sender whose stream is being received is no longer in the "heard" list, so a connected
+    // ? card shows its row instead.
+    let playing = incoming_row(cx.snap, strip)
+        .and_then(|(_, r)| r.stream)
+        .filter(|_| connected);
+    let labels: Vec<String> = match playing {
+        Some(s) => vec![stream_label(
+            s.config.stream_name.as_str(),
+            s.config.source_ipv4,
+        )],
+        None => streams.iter().map(|s| s.0.clone()).collect(),
+    };
+    let mut idx = if connected {
+        0
+    } else {
+        cx.view.simple.recv_stream
+    };
     ui.add_enabled_ui(!connected, |ui| {
-        pick(ui, "simple-recv-stream", &labels, &mut idx)
+        pick_or(
+            ui,
+            "simple-recv-stream",
+            &labels,
+            &mut idx,
+            "waiting for a sender",
+        )
     });
-    cx.view.simple.recv_stream = idx;
+    if !connected {
+        cx.view.simple.recv_stream = idx;
+        if streams.is_empty() {
+            ui.label(
+                RichText::new(format!(
+                    "Waiting for a sender: start sending to this computer, UDP port {}",
+                    cx.snap.rx_port
+                ))
+                .small()
+                .color(theme::GAIN_MARK),
+            );
+        }
+    }
 
     ui.add_space(4.0);
     ui.label("and play it on");
@@ -448,24 +580,45 @@ fn receive_card(ui: &mut Ui, cx: &mut Ctx<'_>) {
         widgets::name(&b, WidgetType::Button, "Disconnect receive");
         if b.clicked() {
             cx.out.commands.extend(disconnect_plan(strip, bus));
+            if let Some((index, _)) = incoming_row(cx.snap, strip) {
+                cx.out.commands.push(Command::SetIncoming {
+                    index,
+                    stream: None,
+                });
+            }
         }
         status(ui, cx, strip, bus);
     } else {
         let b = ui.add_enabled(
-            !outs.is_empty(),
+            !outs.is_empty() && !streams.is_empty(),
             Button::new("Connect").fill(Color32::from_rgb(50, 120, 190)),
         );
         widgets::name(&b, WidgetType::Button, "Connect receive");
-        if b.clicked() {
+        if b.on_disabled_hover_text("Waiting for a sender").clicked() {
             if let (Some((_, rx, rch)), Some((_, sink, sch))) = (streams.get(idx), outs.get(oidx)) {
+                let index = incoming_row(cx.snap, strip)
+                    .map(|(i, _)| i)
+                    .or_else(|| free_incoming_row(cx.snap));
+                let Some(index) = index else {
+                    cx.out.say("every incoming stream row is in use");
+                    return;
+                };
+                let row = Command::SetIncoming {
+                    index,
+                    stream: Some(IncomingStream {
+                        enabled: true,
+                        config: *rx,
+                        strip,
+                        channels: *rch,
+                    }),
+                };
                 cx.out.commands.extend(connect_plan(
                     strip,
                     bus,
                     RECEIVE_LABEL,
-                    SourceEndpoint::LanIn(*rx),
-                    *rch,
-                    *sink,
-                    *sch,
+                    (SourceEndpoint::Unassigned, *rch),
+                    (*sink, *sch),
+                    row,
                 ));
             }
         }
@@ -476,13 +629,32 @@ fn receive_card(ui: &mut Ui, cx: &mut Ctx<'_>) {
 fn status(ui: &mut Ui, cx: &Ctx<'_>, strip: u8, bus: u8) {
     let s = &cx.snap.strips[usize::from(strip)];
     let b = &cx.snap.buses[usize::from(bus)];
-    for link in [&s.link, &b.link] {
+    let incoming = incoming_row(cx.snap, strip)
+        .map(|(_, r)| r)
+        .filter(|r| r.stream.is_some_and(|x| x.enabled));
+    let outgoing = outgoing_row(cx.snap, bus).map(|(_, r)| r);
+    let links = [
+        Some(&s.link),
+        Some(&b.link),
+        incoming.map(|r| &r.link),
+        outgoing.map(|r| &r.link),
+    ];
+    for link in links.into_iter().flatten() {
         if let LinkState::Failed(why) = link {
-            ui.label(RichText::new(format!("⚠ {why}")).color(Color32::from_rgb(235, 110, 90)));
+            ui.label(
+                RichText::new(format!("Problem: {why}")).color(Color32::from_rgb(235, 110, 90)),
+            );
             return;
         }
     }
-    ui.label(describe_source(&s.config.source, cx.devices));
+    match incoming.and_then(|r| r.stream) {
+        // ? `LanIn` here is only a way to reuse the wording for a network source.
+        Some(x) => ui.label(describe_source(
+            &SourceEndpoint::LanIn(x.config),
+            cx.devices,
+        )),
+        None => ui.label(describe_source(&s.config.source, cx.devices)),
+    };
     if let Some(l) = cx.strip_levels(usize::from(strip)) {
         let peak = l.peak_db.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         ui.label(
@@ -491,7 +663,7 @@ fn status(ui: &mut Ui, cx: &Ctx<'_>, strip: u8, bus: u8) {
                 .weak(),
         );
     }
-    if let (SourceEndpoint::LanIn(_), Some(l)) = (s.config.source, cx.lan_rx(usize::from(strip))) {
+    if let (Some(_), Some(l)) = (incoming, cx.lan_rx(usize::from(strip))) {
         if l.last_packet_ms_ago == u32::MAX {
             ui.label(RichText::new("waiting for the other machine...").weak());
         } else {
@@ -504,7 +676,7 @@ fn status(ui: &mut Ui, cx: &Ctx<'_>, strip: u8, bus: u8) {
             );
         }
     }
-    if let Some(t) = b.tx {
+    if let Some(t) = outgoing.and_then(|r| r.tx) {
         ui.label(RichText::new(format!("{} packets sent", t.packets)).small());
     }
 }
@@ -560,13 +732,16 @@ mod tests {
             2,
             1,
             SEND_LABEL,
-            SourceEndpoint::VirtualInput { index: 0 },
-            2,
-            sink,
-            2,
+            (SourceEndpoint::VirtualInput { index: 0 }, 2),
+            (sink, 2),
+            Command::SetOutgoing {
+                index: 0,
+                stream: None,
+            },
         );
         assert!(matches!(c[2], Command::StripSource { strip: 2, .. }));
         assert!(matches!(c[3], Command::BusSink { bus: 1, .. }));
+        assert!(matches!(c[4], Command::SetOutgoing { .. }));
         assert!(
             matches!(c.last(), Some(Command::Route { send, .. }) if send.enabled),
             "route last"
@@ -631,10 +806,45 @@ mod tests {
     }
 
     #[test]
-    fn receive_always_offers_any_sender() {
-        let s = sample_snapshot();
+    fn receive_offers_only_senders_actually_heard() {
+        let mut s = sample_snapshot();
+        assert!(receive_streams(&s, NetworkBufferPreset::Fast).is_empty());
+        s.seen_senders.push(app_core::types::SeenSenderState {
+            ip: [10, 0, 0, 7],
+            stream_name: "Music".into(),
+            channels: 2,
+            sample_rate: 48_000,
+            format: 1,
+            packets: 3,
+        });
         let v = receive_streams(&s, NetworkBufferPreset::Fast);
         assert_eq!(v.len(), 1);
-        assert_eq!(v[0].1.source_ipv4, [0, 0, 0, 0]);
+        assert_eq!(v[0].0, "Music from 10.0.0.7");
+        assert_eq!(v[0].1.source_ipv4, [10, 0, 0, 7]);
+    }
+
+    #[test]
+    fn a_strip_or_bus_used_by_a_stream_row_is_not_free() {
+        let mut s = sample_snapshot();
+        s.incoming[0].stream = Some(IncomingStream {
+            enabled: true,
+            config: LanRxConfig {
+                source_ipv4: [10, 0, 0, 7],
+                ..LanRxConfig::default()
+            },
+            strip: 0,
+            channels: 2,
+        });
+        s.outgoing[0].stream = Some(OutgoingStream {
+            enabled: true,
+            bus: 0,
+            config: LanTxConfig::default(),
+        });
+        assert_eq!(find_strip(&s, SEND_LABEL), Some(1));
+        assert_eq!(find_bus(&s, SEND_LABEL), Some(1));
+        assert_eq!(free_incoming_row(&s), Some(1));
+        assert_eq!(free_outgoing_row(&s), Some(1));
+        s.strips[0].config.sends[0].enabled = true;
+        assert!(is_connected(&s, 0, 0), "row in, row out, send on");
     }
 }

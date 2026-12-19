@@ -8,21 +8,25 @@
 use crate::control::{ControlApi, ControlResult};
 use crate::paths;
 use crate::probe;
-use crate::profile::{self, NetworkProfile, Profile, default_bus, default_strip};
+use crate::profile::{self, NetworkProfile, Profile, TableRow, default_bus, default_strip};
 use crate::recorder::{self, RecordFormat, Recorder};
+use crate::spectrum::{Analyzer, FLOOR_DB, IDLE_OFF};
 use crate::types::{
-    BusState, Command, ControlError, DiscoveredState, DiscoveryState, EngineStatus, LanRxLevels,
-    LinkState, MeterLevels, MeterSnapshot, PROTOCOL_VERSION, PeerState, PolicyState, ProbeReport,
-    ProbeRequest, SeenSenderState, StateSnapshot, StripState, TxState,
+    BusState, Command, ControlError, DiscoveredState, DiscoveryState, EngineStatus, IncomingState,
+    IncomingStream, LanRxLevels, LinkState, MeterLevels, MeterSnapshot, OutgoingState,
+    OutgoingStream, PROTOCOL_VERSION, PeerState, PolicyState, ProbeReport, ProbeRequest,
+    SPECTRUM_BINS, STREAM_ROWS, SeenSenderState, Spectrum, StateSnapshot, StreamFacts, StripState,
+    TxState,
 };
 use crate::ui_state::UiLayout;
 use audio_engine::{
-    ControlPorts, EngineHandles, EngineStats, InputPort, OutputPort, sanitize_bands, sanitize_dsp,
+    ControlPorts, EngineHandles, EngineStats, InputPort, OutputPort, TapPort, sanitize_bands,
+    sanitize_depth, sanitize_dsp, sanitize_tone,
 };
 use audio_types::{
-    BusConfig, BusId, ClockDomain, EngineCommand, EqBand, FixedStr, MAX_BUSES, MAX_CHANNELS,
-    MAX_STRIPS, PortSlot, RouteSend, SinkEndpoint, SourceEndpoint, StripConfig, StripDsp, StripId,
-    Telemetry, load_f32,
+    AnalyzerSource, BusConfig, BusId, ChannelMode, ClockDomain, EQ_BANDS, EngineCommand, EqBand,
+    FixedStr, Intellipan, MAX_BUSES, MAX_CHANNELS, MAX_STRIPS, PortSlot, RouteSend, SinkEndpoint,
+    SourceEndpoint, StripDsp, StripId, Telemetry, default_eq, effective_eq, load_f32,
 };
 use net_vban::discovery::{Advert, Discovery};
 use net_vban::jitter::AdaptiveTarget;
@@ -51,6 +55,13 @@ const MAX_PINGS: u8 = 32;
 /// Longest remote command text we send (one VBAN-TEXT packet holds far more, this is a sanity cap).
 const MAX_PEER_TEXT: usize = 512;
 const MAX_CLICKS: u8 = 50;
+/// How long opening an outgoing stream waits for the mixer to let go of a just-detached ring.
+const TAP_WAIT: Duration = Duration::from_millis(100);
+/// What a command gets that still puts a network stream on a strip or a bus.
+const USE_INCOMING_TABLE: &str =
+    "a strip cannot be a network input any more: add a row to the incoming stream table";
+const USE_OUTGOING_TABLE: &str =
+    "a bus cannot be a network output any more: add a row to the outgoing stream table";
 
 // SECTION: Configuration
 /// How the daemon identifies itself and where it keeps things.
@@ -91,11 +102,37 @@ impl Default for DaemonConfig {
 enum StripLink {
     None,
     Device(Box<dyn AudioStream>),
-    Lan {
-        key: StreamKey,
-        slot: PortSlot,
-        tuner: LanTuner,
-    },
+}
+
+// * Network streams are not strip or bus links: they live in their own two tables.
+struct IncomingLink {
+    key: StreamKey,
+    slot: PortSlot,
+    tuner: LanTuner,
+    /// The strip this stream feeds.
+    strip: usize,
+}
+
+struct IncomingRow {
+    stream: Option<IncomingStream>,
+    /// Present while the row is running.
+    link: Option<IncomingLink>,
+    state: LinkState,
+}
+
+struct OutgoingLink {
+    /// Owns the send thread, and inside it the tap ring's reading half.
+    tx: TxStream,
+    slot: PortSlot,
+    bus: usize,
+    /// The bus width the tap was attached with.
+    channels: u8,
+}
+
+struct OutgoingRow {
+    stream: Option<OutgoingStream>,
+    link: Option<OutgoingLink>,
+    state: LinkState,
 }
 
 // SECTION: LAN target tuning
@@ -159,21 +196,23 @@ struct TunerAction {
 enum BusLink {
     None,
     Device(Box<dyn AudioStream>),
-    Lan { tx: TxStream, slot: PortSlot },
 }
 
 struct StripSlot {
-    config: StripConfig,
+    config: audio_types::StripConfig,
+    /// The strip's own source (`config.source`). Empty while a network row has taken over.
     link: StripLink,
     state: LinkState,
+    /// The incoming-table row that feeds this strip instead of its own source.
+    net: Option<u8>,
 }
 
 struct BusSlot {
     config: BusConfig,
     link: BusLink,
     state: LinkState,
-    /// How many channels the mixer writes into this bus's rings. The engine only learns it from
-    /// `AttachBusOutput` (2 until then, and it keeps the last value after a detach), so the
+    /// How many channels the mixer writes into this bus's rings: the device output's while one
+    /// is attached, else the widest outgoing tap's, else whatever it was (2 at start). The
     /// recorder file is opened with this, not with `config.channels`.
     engine_channels: u8,
     recorder: Option<Recorder>,
@@ -195,6 +234,9 @@ struct Inner {
     telemetry: Arc<Telemetry>,
     strips: Vec<StripSlot>,
     buses: Vec<BusSlot>,
+    /// Both tables are `STREAM_ROWS` long.
+    incoming: Vec<IncomingRow>,
+    outgoing: Vec<OutgoingRow>,
     rx: RxSocket,
     service: Service,
     /// Opened on the first remote command (`Command::PeerText`).
@@ -212,6 +254,9 @@ struct Inner {
 
 struct Shared {
     inner: Mutex<Inner>,
+    /// Apart from `inner`, so polling the spectrum never waits for a slow device open.
+    // !! Lock order when both are needed: `analyzer` first, then `inner`.
+    analyzer: Mutex<Analyzer>,
     telemetry: Arc<Telemetry>,
     stats: Arc<EngineStats>,
     rx_port: u16,
@@ -270,6 +315,26 @@ fn channel_count(c: u8) -> ControlResult<u8> {
         )))
     }
 }
+
+fn row_index(i: u8) -> ControlResult<usize> {
+    let i = usize::from(i);
+    if i < STREAM_ROWS {
+        Ok(i)
+    } else {
+        Err(ControlError::Invalid(format!(
+            "stream row {i} does not exist (0..{STREAM_ROWS})"
+        )))
+    }
+}
+
+/// The text for `LinkState::Failed`. A refusal already reads as a sentence, without the
+/// "invalid request:" that the error type puts in front of it.
+fn why(e: &ControlError) -> String {
+    match e {
+        ControlError::Invalid(reason) => reason.clone(),
+        other => other.to_string(),
+    }
+}
 // !SECTION: Validation helpers
 
 impl Inner {
@@ -298,6 +363,11 @@ impl Inner {
             gain_db: c.gain_db,
         })?;
         self.send(EngineCommand::SetStripPan { strip, pan: c.pan })?;
+        self.send(EngineCommand::SetStripDepth {
+            strip,
+            depth: c.depth,
+        })?;
+        self.send(EngineCommand::SetStripFx { strip, fx: c.fx })?;
         self.send(EngineCommand::SetStripMute {
             strip,
             mute: c.mute,
@@ -306,7 +376,11 @@ impl Inner {
             strip,
             solo: c.solo,
         })?;
-        self.send(EngineCommand::SetStripDsp { strip, dsp: c.dsp })?;
+        self.send(EngineCommand::SetStripMode {
+            strip,
+            mode: c.mode,
+        })?;
+        self.send_strip_dsp(strip, &c.dsp, None)?;
         for (b, send) in c.sends.iter().enumerate() {
             self.send(EngineCommand::SetRouteSend {
                 strip,
@@ -324,10 +398,121 @@ impl Inner {
             gain_db: c.gain_db,
         })?;
         self.send(EngineCommand::SetBusMute { bus, mute: c.mute })?;
-        self.send(EngineCommand::SetBusEq { bus, eq: c.eq })?;
+        self.send(EngineCommand::SetBusMode { bus, mode: c.mode })?;
+        self.send_bus_eq(bus, &effective_eq(&c.tone, &c.eq, c.eq_on), None)?;
         self.set_record(b, c.record)
     }
+
+    // ? One engine command is at most 128 bytes, too small for a whole DSP block, so the gate,
+    // ? the compressor and each EQ band travel separately. With `old`, only what changed is
+    // ? sent, so dragging one knob does not flood the queue.
+    fn send_strip_dsp(
+        &mut self,
+        strip: StripId,
+        dsp: &StripDsp,
+        old: Option<&StripDsp>,
+    ) -> ControlResult<()> {
+        if old.is_none_or(|o| o.gate != dsp.gate) {
+            self.send(EngineCommand::SetStripGate {
+                strip,
+                gate: dsp.gate,
+            })?;
+        }
+        if old.is_none_or(|o| o.comp != dsp.comp) {
+            self.send(EngineCommand::SetStripComp {
+                strip,
+                comp: dsp.comp,
+            })?;
+        }
+        if old.is_none_or(|o| o.limit_db != dsp.limit_db) {
+            self.send(EngineCommand::SetStripLimit {
+                strip,
+                limit_db: dsp.limit_db,
+            })?;
+        }
+        // ? The mixer knows 12 bands only. While the Bass/Mid/Treble knobs are audible they are
+        // ? what it runs (in slots 0..3, the rest off); the stored 12 bands wait untouched.
+        // ? The master switch (`eq_on`) off sends all twelve slots disabled; the stored bands
+        // ? and knobs stay as they are, so switching on again restores them.
+        let now = effective_eq(&dsp.tone, &dsp.eq, dsp.eq_on);
+        let before = old.map(|o| effective_eq(&o.tone, &o.eq, o.eq_on));
+        for (band, params) in now.iter().enumerate() {
+            if before.is_none_or(|o| o[band] != *params) {
+                self.send(EngineCommand::SetStripEqBand {
+                    strip,
+                    band: band as u8,
+                    params: *params,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn send_bus_eq(
+        &mut self,
+        bus: BusId,
+        eq: &[EqBand; EQ_BANDS],
+        old: Option<&[EqBand; EQ_BANDS]>,
+    ) -> ControlResult<()> {
+        for (band, params) in eq.iter().enumerate() {
+            if old.is_none_or(|o| o[band] != *params) {
+                self.send(EngineCommand::SetBusEqBand {
+                    bus,
+                    band: band as u8,
+                    params: *params,
+                })?;
+            }
+        }
+        Ok(())
+    }
     // !SECTION: Engine commands
+
+    // SECTION: Deleting a strip or a bus
+    // ? "Delete" in the UI hides the column; what the daemon does is put it back to factory
+    // ? settings, so adding the column again starts fresh. It refuses while the column is
+    // ? connected to anything, so a delete can never silence a running route, and the first strip
+    // ? and bus always stay (the expert panel needs one route).
+    fn reset_strip(&mut self, i: usize) -> ControlResult<()> {
+        if i == 0 {
+            return Err(ControlError::Invalid("strip 1 cannot be deleted".into()));
+        }
+        let fed = self
+            .incoming
+            .iter()
+            .any(|r| r.stream.is_some_and(|s| usize::from(s.strip) == i));
+        if self.strips[i].config.source != SourceEndpoint::Unassigned
+            || self.strips[i].net.is_some()
+            || fed
+        {
+            return Err(ControlError::Invalid(
+                "the strip still has a device or a network stream".into(),
+            ));
+        }
+        self.strips[i].config = default_strip(i);
+        self.push_strip_params(i)
+    }
+
+    fn reset_bus(&mut self, b: usize) -> ControlResult<()> {
+        if b == 0 {
+            return Err(ControlError::Invalid("bus 1 cannot be deleted".into()));
+        }
+        let sent = self
+            .outgoing
+            .iter()
+            .any(|r| r.stream.is_some_and(|s| usize::from(s.bus) == b));
+        let routed = self.strips.iter().any(|s| s.config.sends[b].enabled);
+        if self.buses[b].config.sink != SinkEndpoint::Unassigned || sent || routed {
+            return Err(ControlError::Invalid(
+                "the bus still has a device, a network stream or a route into it".into(),
+            ));
+        }
+        if self.buses[b].config.record {
+            self.set_record(b, false)?;
+        }
+        self.buses[b].config = default_bus(b);
+        self.push_bus_params(b)
+    }
+    // !SECTION: Deleting a strip or a bus
 
     // SECTION: Recording
     // ? The order matters at both ends. Starting: open the file and the writer thread first, then
@@ -432,23 +617,26 @@ impl Inner {
     // !SECTION: Recording
 
     // SECTION: Strip sources
-    /// Close whatever feeds strip `i` and give its ring back to the pool.
+    /// Detach whatever the mixer reads into `strip`. Putting the clock back to `Master` also
+    /// clears the jitter-buffer figures the mixer published for it.
+    fn detach_strip_input(&mut self, strip: StripId) {
+        let _ = self.send(EngineCommand::DetachStripInput { strip });
+        let _ = self.send(EngineCommand::SetStripClock {
+            strip,
+            clock: ClockDomain::Master,
+        });
+    }
+
+    /// Close the strip's own source and give its ring back to the pool. A network row feeding
+    /// the strip is not touched.
     fn close_strip(&mut self, i: usize) {
-        let strip = StripId(i as u8);
         match std::mem::replace(&mut self.strips[i].link, StripLink::None) {
             StripLink::None => {}
             StripLink::Device(stream) => {
                 // Detach first so the mixer stops reading before the ring can be reused.
-                let _ = self.send(EngineCommand::DetachStripInput { strip });
+                self.detach_strip_input(StripId(i as u8));
                 if let Some(ClosedPort::Input(port)) = stream.close() {
                     self.ports.release_input(port);
-                }
-            }
-            StripLink::Lan { key, slot, .. } => {
-                let _ = self.send(EngineCommand::DetachStripInput { strip });
-                if let Ok(Some(stream)) = self.rx.remove_stream(key) {
-                    self.ports
-                        .release_input(InputPort::from_parts(slot, stream.into_producer()));
                 }
             }
         }
@@ -479,30 +667,8 @@ impl Inner {
         let strip = StripId(i as u8);
         match source {
             SourceEndpoint::Unassigned => Ok(()),
-            SourceEndpoint::LanIn(cfg) => {
-                let port = self.ports.acquire_input().ok_or(ControlError::NoFreePort)?;
-                let (slot, producer) = port.into_parts();
-                let counters = Arc::new(StreamCounters::default());
-                let mut stream = StreamRx::new(
-                    producer,
-                    usize::from(channels),
-                    cfg.buffer,
-                    Arc::clone(&counters),
-                );
-                stream.attach_telemetry(Arc::clone(&self.telemetry), i);
-                let key = StreamKey::from_config(&cfg);
-                if let Err((e, back)) = self.rx.add_stream(key, stream) {
-                    if let Some(back) = back {
-                        self.ports
-                            .release_input(InputPort::from_parts(slot, back.into_producer()));
-                    }
-                    return Err(ControlError::Network(e.to_string()));
-                }
-                let tuner = LanTuner::new(&cfg, Arc::clone(&counters));
-                let first_target = tuner.sent_ms;
-                self.strips[i].link = StripLink::Lan { key, slot, tuner };
-                self.attach_strip(strip, slot, channels, first_target)
-            }
+            // ? Refused by the command and converted by the profile loader; kept for the match.
+            SourceEndpoint::LanIn(_) => Err(ControlError::Invalid(USE_INCOMING_TABLE.into())),
             device_source => {
                 let port = self.ports.acquire_input().ok_or(ControlError::NoFreePort)?;
                 let slot = port.slot();
@@ -564,7 +730,284 @@ impl Inner {
     }
     // !SECTION: Strip sources
 
+    // SECTION: Incoming streams
+    /// Stop row `r` and give its ring back. Its strip stays marked as taken over until
+    /// `restore_strips` (or another row) claims it, so an edit does not reopen the strip's own
+    /// device just to close it again.
+    fn close_incoming(&mut self, r: usize) {
+        self.incoming[r].state = LinkState::Idle;
+        let Some(link) = self.incoming[r].link.take() else {
+            return;
+        };
+        self.detach_strip_input(StripId(link.strip as u8));
+        if let Ok(Some(stream)) = self.rx.remove_stream(link.key) {
+            self.ports
+                .release_input(InputPort::from_parts(link.slot, stream.into_producer()));
+        }
+        // !! Only after `remove_stream`: the receive thread writes these until the stream is
+        // !! gone.
+        let t = &self.telemetry.lan_rx[link.strip];
+        t.packets_lost.store(0, Relaxed);
+        t.packets_late.store(0, Relaxed);
+        t.last_packet_ms_ago.store(u32::MAX, Relaxed);
+    }
+
+    /// (Re)start row `r` as its settings say. Empty and disabled rows just stay closed.
+    fn open_incoming(&mut self, r: usize) -> ControlResult<()> {
+        self.close_incoming(r);
+        let Some(row) = self.incoming[r].stream.filter(|s| s.enabled) else {
+            return Ok(());
+        };
+        let result = self.try_open_incoming(r, row);
+        self.incoming[r].state = match &result {
+            Ok(()) => LinkState::Running,
+            Err(e) => LinkState::Failed(why(e)),
+        };
+        result
+    }
+
+    fn try_open_incoming(&mut self, r: usize, row: IncomingStream) -> ControlResult<()> {
+        let ip = Ipv4Addr::from(row.config.source_ipv4);
+        if ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() {
+            return Err(ControlError::Invalid("enter the sender's address".into()));
+        }
+        let i = usize::from(row.strip);
+        let key = StreamKey::from_config(&row.config);
+        // One running row per strip, and one per sender and stream name. The receive thread
+        // takes an empty name as "any stream", so it overlaps every name from that sender.
+        for (other, o) in self.incoming.iter().enumerate() {
+            let Some(link) = &o.link else {
+                continue;
+            };
+            if link.strip == i {
+                return Err(ControlError::Invalid(format!(
+                    "strip \"{}\" is already fed by incoming stream {}",
+                    self.strips[i].config.label.as_str(),
+                    other + 1
+                )));
+            }
+            let (theirs, ours) = (link.key.name.as_str(), key.name.as_str());
+            if link.key.source == key.source
+                && (theirs == ours || theirs.is_empty() || ours.is_empty())
+            {
+                let what = if theirs.is_empty() {
+                    "every stream".to_owned()
+                } else {
+                    format!("\"{theirs}\"")
+                };
+                return Err(ControlError::Invalid(format!(
+                    "incoming stream {} already receives {what} from {ip}",
+                    other + 1,
+                )));
+            }
+        }
+        // The strip's own device lets go; `config.source` stays for later.
+        self.close_strip(i);
+        self.strips[i].net = Some(r as u8);
+
+        let port = self.ports.acquire_input().ok_or(ControlError::NoFreePort)?;
+        let (slot, producer) = port.into_parts();
+        let counters = Arc::new(StreamCounters::default());
+        let mut stream = StreamRx::new(
+            producer,
+            usize::from(row.channels),
+            row.config.buffer,
+            Arc::clone(&counters),
+        );
+        stream.attach_telemetry(Arc::clone(&self.telemetry), i);
+        if let Err((e, back)) = self.rx.add_stream(key, stream) {
+            if let Some(back) = back {
+                self.ports
+                    .release_input(InputPort::from_parts(slot, back.into_producer()));
+            }
+            return Err(ControlError::Network(e.to_string()));
+        }
+        let tuner = LanTuner::new(&row.config, counters);
+        let first_target = tuner.sent_ms;
+        self.incoming[r].link = Some(IncomingLink {
+            key,
+            slot,
+            tuner,
+            strip: i,
+        });
+        self.attach_strip(StripId(row.strip), slot, row.channels, first_target)
+    }
+
+    /// Is strip `i` fed by a running network row right now?
+    fn is_taken_over(&self, i: usize) -> bool {
+        self.strips[i].net.is_some_and(|r| {
+            self.incoming[usize::from(r)]
+                .link
+                .as_ref()
+                .is_some_and(|l| l.strip == i)
+        })
+    }
+
+    /// Give every strip that no row feeds any more its own source back.
+    fn restore_strips(&mut self) {
+        for i in 0..MAX_STRIPS {
+            if self.strips[i].net.is_some() && !self.is_taken_over(i) {
+                self.strips[i].net = None;
+                let c = self.strips[i].config;
+                let _ = self.open_strip(i, c.source, c.channels);
+            }
+        }
+    }
+
+    /// Start row `edited`, then every other enabled row that is waiting (the edit may have
+    /// freed the strip or the sender it wanted), then restore strips nobody feeds. Returns what
+    /// happened to row `edited`.
+    fn reconcile_incoming(&mut self, edited: usize) -> ControlResult<()> {
+        let result = self.open_incoming(edited);
+        for r in 0..STREAM_ROWS {
+            if r != edited && self.incoming[r].link.is_none() {
+                let _ = self.open_incoming(r);
+            }
+        }
+        self.restore_strips();
+        result
+    }
+
+    fn set_incoming(&mut self, r: usize, stream: Option<IncomingStream>) -> ControlResult<()> {
+        if let Some(s) = &stream {
+            strip_index(s.strip)?;
+            channel_count(s.channels)?;
+        }
+        // Sending a running row again unchanged must not interrupt its audio.
+        if self.incoming[r].stream == stream && self.incoming[r].link.is_some() {
+            return Ok(());
+        }
+        self.close_incoming(r);
+        self.incoming[r].stream = stream;
+        self.reconcile_incoming(r)
+    }
+    // !SECTION: Incoming streams
+
+    // SECTION: Outgoing streams
+    fn close_outgoing(&mut self, r: usize) {
+        self.outgoing[r].state = LinkState::Idle;
+        let Some(link) = self.outgoing[r].link.take() else {
+            return;
+        };
+        // ? Detach before releasing: the pool only hands the ring out again once the mixer has
+        // ? processed the detach.
+        let _ = self.send(EngineCommand::DetachBusTap { slot: link.slot });
+        if let Some(consumer) = link.tx.stop() {
+            self.ports
+                .release_tap(TapPort::from_parts(link.slot, consumer));
+        }
+        self.refresh_bus_width(link.bus);
+    }
+
+    fn open_outgoing(&mut self, r: usize) -> ControlResult<()> {
+        self.close_outgoing(r);
+        let Some(row) = self.outgoing[r].stream.filter(|s| s.enabled) else {
+            return Ok(());
+        };
+        let result = self.try_open_outgoing(r, row);
+        self.outgoing[r].state = match &result {
+            Ok(()) => LinkState::Running,
+            Err(e) => LinkState::Failed(why(e)),
+        };
+        result
+    }
+
+    fn acquire_tap(&mut self) -> ControlResult<TapPort> {
+        let deadline = Instant::now() + TAP_WAIT;
+        loop {
+            if let Some(port) = self.ports.acquire_tap() {
+                return Ok(port);
+            }
+            // A ring detached a moment ago is free but not quiet until the mixer's next block.
+            if self.ports.free_taps() == 0 || Instant::now() >= deadline {
+                return Err(ControlError::NoFreePort);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn try_open_outgoing(&mut self, r: usize, row: OutgoingStream) -> ControlResult<()> {
+        if Ipv4Addr::from(row.config.peer_ipv4).is_unspecified() {
+            return Err(ControlError::Invalid(
+                "enter the destination address".into(),
+            ));
+        }
+        let b = usize::from(row.bus);
+        let channels = self.buses[b].config.channels;
+        let (slot, consumer) = self.acquire_tap()?.into_parts();
+        match TxStream::spawn(row.config, consumer, usize::from(channels)) {
+            Ok(tx) => {
+                self.outgoing[r].link = Some(OutgoingLink {
+                    tx,
+                    slot,
+                    bus: b,
+                    channels,
+                });
+                self.send(EngineCommand::AttachBusTap {
+                    bus: BusId(row.bus),
+                    slot,
+                    channels,
+                })?;
+                self.refresh_bus_width(b);
+                Ok(())
+            }
+            Err((e, back)) => {
+                if let Some(consumer) = back {
+                    self.ports.release_tap(TapPort::from_parts(slot, consumer));
+                }
+                Err(ControlError::Network(e.to_string()))
+            }
+        }
+    }
+
+    /// Restart the rows of bus `b` whose tap does not have the bus's channel count (also rows
+    /// that failed before: the new width may suit them).
+    fn restart_taps(&mut self, b: usize) {
+        let channels = self.buses[b].config.channels;
+        for r in 0..STREAM_ROWS {
+            let row = &self.outgoing[r];
+            let on_this_bus = row
+                .stream
+                .is_some_and(|s| s.enabled && usize::from(s.bus) == b);
+            let stale = row.link.as_ref().is_none_or(|l| l.channels != channels);
+            if on_this_bus && stale {
+                let _ = self.open_outgoing(r);
+            }
+        }
+    }
+
+    fn set_outgoing(&mut self, r: usize, stream: Option<OutgoingStream>) -> ControlResult<()> {
+        if let Some(s) = &stream {
+            bus_index(s.bus)?;
+        }
+        if self.outgoing[r].stream == stream && self.outgoing[r].link.is_some() {
+            return Ok(());
+        }
+        self.close_outgoing(r);
+        self.outgoing[r].stream = stream;
+        self.open_outgoing(r)
+    }
+    // !SECTION: Outgoing streams
+
     // SECTION: Bus sinks
+    /// Keep `engine_channels` equal to what the mixer does, and the recorder file with it.
+    fn refresh_bus_width(&mut self, b: usize) {
+        let width = match self.buses[b].link {
+            BusLink::Device(_) => Some(self.buses[b].config.channels),
+            BusLink::None => self
+                .outgoing
+                .iter()
+                .filter_map(|r| r.link.as_ref())
+                .filter(|l| l.bus == b)
+                .map(|l| l.channels)
+                .max(),
+        };
+        if let Some(width) = width {
+            self.buses[b].engine_channels = width;
+        }
+        self.sync_recorder(b);
+    }
+
     fn close_bus(&mut self, b: usize) {
         let bus = BusId(b as u8);
         match std::mem::replace(&mut self.buses[b].link, BusLink::None) {
@@ -573,13 +1016,6 @@ impl Inner {
                 let _ = self.send(EngineCommand::DetachBusOutput { bus });
                 if let Some(ClosedPort::Output(port)) = stream.close() {
                     self.ports.release_output(port);
-                }
-            }
-            BusLink::Lan { tx, slot } => {
-                let _ = self.send(EngineCommand::DetachBusOutput { bus });
-                if let Some(consumer) = tx.stop() {
-                    self.ports
-                        .release_output(OutputPort::from_parts(slot, consumer));
                 }
             }
         }
@@ -591,13 +1027,14 @@ impl Inner {
         self.buses[b].config.sink = sink;
         self.buses[b].config.channels = channels;
         let result = self.try_open_bus(b, sink, channels);
-        // A new channel count means the recorder file must be re-opened with it.
-        self.sync_recorder(b);
         self.buses[b].state = match &result {
             Ok(()) if sink == SinkEndpoint::Unassigned => LinkState::Idle,
             Ok(()) => LinkState::Running,
             Err(e) => LinkState::Failed(e.to_string()),
         };
+        // The taps carry the bus's width, and a new width means a new recorder file.
+        self.restart_taps(b);
+        self.refresh_bus_width(b);
         result
     }
 
@@ -605,31 +1042,7 @@ impl Inner {
         let bus = BusId(b as u8);
         match sink {
             SinkEndpoint::Unassigned => Ok(()),
-            SinkEndpoint::LanOut(cfg) => {
-                let port = self
-                    .ports
-                    .acquire_output()
-                    .ok_or(ControlError::NoFreePort)?;
-                let (slot, consumer) = port.into_parts();
-                match TxStream::spawn(cfg, consumer, usize::from(channels)) {
-                    Ok(tx) => {
-                        self.buses[b].link = BusLink::Lan { tx, slot };
-                        self.buses[b].engine_channels = channels;
-                        self.send(EngineCommand::AttachBusOutput {
-                            bus,
-                            slot,
-                            channels,
-                        })
-                    }
-                    Err((e, back)) => {
-                        if let Some(consumer) = back {
-                            self.ports
-                                .release_output(OutputPort::from_parts(slot, consumer));
-                        }
-                        Err(ControlError::Network(format!("{e:?}")))
-                    }
-                }
-            }
+            SinkEndpoint::LanOut(_) => Err(ControlError::Invalid(USE_OUTGOING_TABLE.into())),
             device_sink => {
                 let port = self
                     .ports
@@ -639,7 +1052,6 @@ impl Inner {
                 match self.backend.open_output(&device_sink, channels, port) {
                     Ok(stream) => {
                         self.buses[b].link = BusLink::Device(stream);
-                        self.buses[b].engine_channels = channels;
                         self.send(EngineCommand::AttachBusOutput {
                             bus,
                             slot,
@@ -657,17 +1069,18 @@ impl Inner {
     // !SECTION: Bus sinks
 
     // SECTION: LAN target tuning
-    /// Run each LAN strip's tuner: follow the receive thread's target in the mixer and drive the
-    /// adaptive mode. Called from the housekeeping thread.
+    /// Run each incoming stream's tuner: follow the receive thread's target in the mixer and
+    /// drive the adaptive mode. Called from the housekeeping thread.
     fn tune_lan_targets(&mut self) {
         let mut moves: Vec<(usize, StreamKey, TunerAction)> = Vec::new();
-        for i in 0..MAX_STRIPS {
-            let underruns = self.telemetry.lan_rx[i].underruns.load(Relaxed);
-            if let StripLink::Lan { key, tuner, .. } = &mut self.strips[i].link {
-                let act = tuner.poll(underruns);
-                if act.override_ms.is_some() || act.engine_ms.is_some() {
-                    moves.push((i, *key, act));
-                }
+        for row in &mut self.incoming {
+            let Some(link) = &mut row.link else {
+                continue;
+            };
+            let underruns = self.telemetry.lan_rx[link.strip].underruns.load(Relaxed);
+            let act = link.tuner.poll(underruns);
+            if act.override_ms.is_some() || act.engine_ms.is_some() {
+                moves.push((link.strip, link.key, act));
             }
         }
         for (i, key, act) in moves {
@@ -741,6 +1154,27 @@ impl Inner {
                     pan,
                 })
             }
+            Command::StripDepth { strip, depth } => {
+                let i = strip_index(strip)?;
+                let depth = sanitize_depth(depth)
+                    .ok_or_else(|| ControlError::Invalid("depth is not a number".into()))?;
+                self.strips[i].config.depth = depth;
+                self.send(EngineCommand::SetStripDepth {
+                    strip: StripId(strip),
+                    depth,
+                })
+            }
+            Command::StripFx { strip, fx } => {
+                let i = strip_index(strip)?;
+                let fx = fx.sanitized().ok_or_else(|| {
+                    ControlError::Invalid("an IntelliPan value is not a number".into())
+                })?;
+                self.strips[i].config.fx = fx;
+                self.send(EngineCommand::SetStripFx {
+                    strip: StripId(strip),
+                    fx,
+                })
+            }
             Command::StripMute { strip, mute } => {
                 let i = strip_index(strip)?;
                 self.strips[i].config.mute = mute;
@@ -757,6 +1191,14 @@ impl Inner {
                     solo,
                 })
             }
+            Command::StripMode { strip, mode } => {
+                let i = strip_index(strip)?;
+                self.strips[i].config.mode = mode;
+                self.send(EngineCommand::SetStripMode {
+                    strip: StripId(strip),
+                    mode,
+                })
+            }
             Command::StripLabel { strip, label } => {
                 let i = strip_index(strip)?;
                 self.strips[i].config.label = FixedStr::from_str_trunc(&label);
@@ -766,11 +1208,8 @@ impl Inner {
                 let i = strip_index(strip)?;
                 let dsp = sanitize_dsp(&dsp)
                     .ok_or_else(|| ControlError::Invalid("a DSP value is not a number".into()))?;
-                self.strips[i].config.dsp = dsp;
-                self.send(EngineCommand::SetStripDsp {
-                    strip: StripId(strip),
-                    dsp,
-                })
+                let old = std::mem::replace(&mut self.strips[i].config.dsp, dsp);
+                self.send_strip_dsp(StripId(strip), &dsp, Some(&old))
             }
             Command::StripSource {
                 strip,
@@ -778,7 +1217,17 @@ impl Inner {
                 channels,
             } => {
                 let i = strip_index(strip)?;
-                self.open_strip(i, source, channel_count(channels)?)
+                let channels = channel_count(channels)?;
+                if matches!(source, SourceEndpoint::LanIn(_)) {
+                    return Err(ControlError::Invalid(USE_INCOMING_TABLE.into()));
+                }
+                if self.strips[i].net.is_some() {
+                    // Taken over by a network row: remember it for when the row lets go.
+                    self.strips[i].config.source = source;
+                    self.strips[i].config.channels = channels;
+                    return Ok(());
+                }
+                self.open_strip(i, source, channels)
             }
             Command::Route { strip, bus, send } => {
                 let (i, b) = (strip_index(strip)?, bus_index(bus)?);
@@ -810,21 +1259,40 @@ impl Inner {
                     mute,
                 })
             }
+            Command::BusMode { bus, mode } => {
+                let b = bus_index(bus)?;
+                self.buses[b].config.mode = mode;
+                self.send(EngineCommand::SetBusMode {
+                    bus: BusId(bus),
+                    mode,
+                })
+            }
             Command::BusLabel { bus, label } => {
                 let b = bus_index(bus)?;
                 self.buses[b].config.label = FixedStr::from_str_trunc(&label);
                 Ok(())
             }
-            Command::BusEq { bus, eq } => {
+            Command::BusEq { bus, eq, tone } => {
                 let b = bus_index(bus)?;
-                let eq = sanitize_bands(&eq)
-                    .ok_or_else(|| ControlError::Invalid("an EQ value is not a number".into()))?;
-                self.buses[b].config.eq = eq;
-                self.send(EngineCommand::SetBusEq {
-                    bus: BusId(bus),
-                    eq,
-                })
+                let bad = || ControlError::Invalid("an EQ value is not a number".into());
+                let eq = sanitize_bands(&eq).ok_or_else(bad)?;
+                let tone = sanitize_tone(&tone).ok_or_else(bad)?;
+                let c = &mut self.buses[b].config;
+                let before = effective_eq(&c.tone, &c.eq, c.eq_on);
+                (c.eq, c.tone) = (eq, tone);
+                let now = effective_eq(&tone, &eq, c.eq_on);
+                self.send_bus_eq(BusId(bus), &now, Some(&before))
             }
+            Command::BusEqOn { bus, on } => {
+                let b = bus_index(bus)?;
+                let c = &mut self.buses[b].config;
+                let before = effective_eq(&c.tone, &c.eq, c.eq_on);
+                c.eq_on = on;
+                let now = effective_eq(&c.tone, &c.eq, on);
+                self.send_bus_eq(BusId(bus), &now, Some(&before))
+            }
+            Command::ResetStrip { strip } => self.reset_strip(strip_index(strip)?),
+            Command::ResetBus { bus } => self.reset_bus(bus_index(bus)?),
             Command::BusRecord { bus, enabled } => {
                 let b = bus_index(bus)?;
                 self.set_record(b, enabled)
@@ -835,8 +1303,14 @@ impl Inner {
                 channels,
             } => {
                 let b = bus_index(bus)?;
-                self.open_bus(b, sink, channel_count(channels)?)
+                let channels = channel_count(channels)?;
+                if matches!(sink, SinkEndpoint::LanOut(_)) {
+                    return Err(ControlError::Invalid(USE_OUTGOING_TABLE.into()));
+                }
+                self.open_bus(b, sink, channels)
             }
+            Command::SetIncoming { index, stream } => self.set_incoming(row_index(index)?, stream),
+            Command::SetOutgoing { index, stream } => self.set_outgoing(row_index(index)?, stream),
             Command::RxPolicy {
                 accept_any,
                 allowed,
@@ -980,6 +1454,19 @@ impl Inner {
                 allowed: self.policy.manual.clone(),
                 trust_discovered: self.policy.trust_discovered,
                 beacon: self.beacon,
+                incoming_waiting: (0..)
+                    .zip(&self.incoming)
+                    .filter(|(_, r)| r.stream.is_some_and(|s| s.enabled) && r.link.is_none())
+                    .map(|(row, _)| row)
+                    .collect(),
+                incoming: (0..)
+                    .zip(&self.incoming)
+                    .filter_map(|(row, r)| r.stream.map(|stream| TableRow { row, stream }))
+                    .collect(),
+                outgoing: (0..)
+                    .zip(&self.outgoing)
+                    .filter_map(|(row, r)| r.stream.map(|stream| TableRow { row, stream }))
+                    .collect(),
             },
             ui: self.ui.clone(),
         }
@@ -989,17 +1476,21 @@ impl Inner {
     /// are left `Failed`; the rest of the profile still loads.
     fn apply_profile(&mut self, p: Profile) -> ControlResult<()> {
         let p = p.normalize();
+        for r in 0..STREAM_ROWS {
+            self.close_incoming(r);
+            self.incoming[r].stream = None;
+            self.close_outgoing(r);
+            self.outgoing[r].stream = None;
+        }
         for i in 0..MAX_STRIPS {
             self.close_strip(i);
+            self.strips[i].net = None;
         }
         for b in 0..MAX_BUSES {
             self.close_bus(b);
         }
         for (i, config) in p.strips.iter().enumerate() {
-            self.strips[i].config = StripConfig {
-                source: SourceEndpoint::Unassigned,
-                ..*config
-            };
+            self.strips[i].config = *config;
             self.push_strip_params(i)?;
         }
         for (b, config) in p.buses.iter().enumerate() {
@@ -1018,12 +1509,35 @@ impl Inner {
         self.beacon = p.network.beacon;
         self.service.set_beacon(self.beacon);
         self.ui = p.ui.clone();
-        // Open last: the mixer is already configured when the first audio arrives.
+        // Open last: the mixer is already configured when the first audio arrives. Network rows
+        // go before the strips, so a taken-over strip's own device is never opened.
+        for r in &p.network.incoming {
+            self.incoming[usize::from(r.row)].stream = Some(r.stream);
+        }
+        // !! The rows that were running when the profile was saved go first. In plain row order
+        // !! a refused row with a lower number would take the strip or sender from the winner.
+        // ? `sort_by_key` is stable and `false` sorts before `true`.
+        let mut order: Vec<u8> = (0..STREAM_ROWS as u8).collect();
+        order.sort_by_key(|r| p.network.incoming_waiting.contains(r));
+        for r in order {
+            let _ = self.open_incoming(usize::from(r));
+        }
         for (i, config) in p.strips.iter().enumerate() {
-            let _ = self.open_strip(i, config.source, config.channels);
+            if !self.is_taken_over(i) {
+                // A row that failed to start does not keep the strip.
+                self.strips[i].net = None;
+                let _ = self.open_strip(i, config.source, config.channels);
+            }
         }
         for (b, config) in p.buses.iter().enumerate() {
             let _ = self.open_bus(b, config.sink, config.channels);
+        }
+        // Taps after the buses: they take the bus's channel count.
+        for r in &p.network.outgoing {
+            self.outgoing[usize::from(r.row)].stream = Some(r.stream);
+        }
+        for r in 0..STREAM_ROWS {
+            let _ = self.open_outgoing(r);
         }
         Ok(())
     }
@@ -1042,8 +1556,13 @@ impl Inner {
             .find(|&i| {
                 let s = &self.strips[i];
                 matches!(s.link, StripLink::None)
+                    && s.net.is_none()
                     && s.config.source == SourceEndpoint::Unassigned
                     && !s.config.sends.iter().any(|x| x.enabled)
+                    && !self.incoming.iter().any(|r| {
+                        r.stream
+                            .is_some_and(|s| s.enabled && usize::from(s.strip) == i)
+                    })
             })
             .ok_or_else(|| ControlError::Invalid("no free strip for the probe".into()))?;
         let bus = (0..MAX_BUSES)
@@ -1052,6 +1571,11 @@ impl Inner {
                 matches!(self.buses[b].link, BusLink::None)
                     && self.buses[b].config.sink == SinkEndpoint::Unassigned
                     && !self.strips.iter().any(|s| s.config.sends[b].enabled)
+                    // ? An outgoing row would send the probe's clicks over the network.
+                    && !self.outgoing.iter().any(|r| {
+                        r.stream
+                            .is_some_and(|s| s.enabled && usize::from(s.bus) == b)
+                    })
             })
             .ok_or_else(|| ControlError::Invalid("no free bus for the probe".into()))?;
         let input = self.ports.acquire_input().ok_or(ControlError::NoFreePort)?;
@@ -1087,18 +1611,25 @@ impl Inner {
             gain_db: 0.0,
         })?;
         self.send(EngineCommand::SetStripPan { strip, pan: 0.0 })?;
+        self.send(EngineCommand::SetStripDepth { strip, depth: 0.0 })?;
+        self.send(EngineCommand::SetStripFx {
+            strip,
+            fx: Intellipan::NEUTRAL,
+        })?;
         self.send(EngineCommand::SetStripMute { strip, mute: false })?;
         self.send(EngineCommand::SetStripSolo { strip, solo: false })?;
-        self.send(EngineCommand::SetStripDsp {
+        self.send(EngineCommand::SetStripMode {
             strip,
-            dsp: StripDsp::default(),
+            mode: ChannelMode::Stereo,
         })?;
+        self.send_strip_dsp(strip, &StripDsp::default(), None)?;
         self.send(EngineCommand::SetBusGain { bus, gain_db: 0.0 })?;
         self.send(EngineCommand::SetBusMute { bus, mute: false })?;
-        self.send(EngineCommand::SetBusEq {
+        self.send(EngineCommand::SetBusMode {
             bus,
-            eq: [EqBand::default(); 3],
+            mode: ChannelMode::Stereo,
         })?;
+        self.send_bus_eq(bus, &default_eq(), None)?;
         self.send(EngineCommand::AttachBusOutput {
             bus,
             slot: out_slot,
@@ -1124,8 +1655,18 @@ impl Inner {
             bus,
             send: RouteSend::default(),
         });
-        let _ = self.send(EngineCommand::DetachStripInput { strip });
-        let _ = self.send(EngineCommand::DetachBusOutput { bus });
+        // ? The lock is free while the clicks run, so the strip or bus may have been given
+        // ? something real meanwhile. Its attach replaced the probe's, so leave it alone.
+        let s = &self.strips[rig.strip];
+        if s.net.is_none() && matches!(s.link, StripLink::None) {
+            self.detach_strip_input(strip);
+        }
+        if matches!(self.buses[rig.bus].link, BusLink::None) {
+            let _ = self.send(EngineCommand::DetachBusOutput { bus });
+            // The mixer keeps the probe's width until something else is attached.
+            self.buses[rig.bus].engine_channels = 2;
+            self.refresh_bus_width(rig.bus);
+        }
         let _ = self.push_strip_params(rig.strip);
         let _ = self.push_bus_params(rig.bus);
         if let Some(p) = rig.input.take() {
@@ -1165,10 +1706,11 @@ impl LocalControl {
     ) -> ControlResult<Self> {
         let EngineHandles {
             commands,
-            ports,
+            mut ports,
             telemetry,
             stats,
         } = handles;
+        let analyzer = Analyzer::new(ports.acquire_analyzer());
 
         let (service, handler) = Service::new(Identity::new(&cfg.name));
         let policy = RxPolicy::default();
@@ -1200,6 +1742,7 @@ impl LocalControl {
                     config: default_strip(i),
                     link: StripLink::None,
                     state: LinkState::Idle,
+                    net: None,
                 })
                 .collect(),
             buses: (0..MAX_BUSES)
@@ -1210,6 +1753,20 @@ impl LocalControl {
                     engine_channels: 2,
                     recorder: None,
                     record_error: None,
+                })
+                .collect(),
+            incoming: (0..STREAM_ROWS)
+                .map(|_| IncomingRow {
+                    stream: None,
+                    link: None,
+                    state: LinkState::Idle,
+                })
+                .collect(),
+            outgoing: (0..STREAM_ROWS)
+                .map(|_| OutgoingRow {
+                    stream: None,
+                    link: None,
+                    state: LinkState::Idle,
                 })
                 .collect(),
             rx,
@@ -1231,6 +1788,7 @@ impl LocalControl {
         };
         let shared = Arc::new(Shared {
             inner: Mutex::new(inner),
+            analyzer: Mutex::new(analyzer),
             telemetry,
             stats,
             rx_port,
@@ -1275,6 +1833,12 @@ impl Drop for LocalControl {
         }
         // Closing every endpoint returns the rings; the rest goes with `Shared`.
         let mut inner = lock(&self.shared.inner);
+        // !! Outgoing rows before the recorders are stopped: closing a tap re-checks the
+        // !! recorder of its bus and would start a new file otherwise.
+        for r in 0..STREAM_ROWS {
+            inner.close_incoming(r);
+            inner.close_outgoing(r);
+        }
         for i in 0..MAX_STRIPS {
             inner.close_strip(i);
         }
@@ -1319,6 +1883,22 @@ fn housekeeping(shared: &std::sync::Weak<Shared>, stop: &AtomicBool) {
             inner.last_discovery_poll = Instant::now();
             inner.poll_discovery();
         }
+        // ? Release `inner` first: the analyzer lock is always taken before it.
+        drop(inner);
+        stop_idle_analyzer(&shared);
+    }
+}
+
+/// Stop the mixer feeding the analyzer once nobody asks for the spectrum any more.
+fn stop_idle_analyzer(shared: &Shared) {
+    let mut analyzer = lock(&shared.analyzer);
+    if analyzer.source != AnalyzerSource::Off && analyzer.last_asked.elapsed() > IDLE_OFF {
+        let off = EngineCommand::SetAnalyzer {
+            source: AnalyzerSource::Off,
+        };
+        if lock(&shared.inner).send(off).is_ok() {
+            analyzer.source = AnalyzerSource::Off;
+        }
     }
 }
 // !SECTION: LocalControl
@@ -1328,12 +1908,38 @@ fn levels(m: &audio_types::MeterAtomics) -> MeterLevels {
     MeterLevels {
         peak_db: core::array::from_fn(|c| load_f32(&m.peak_db[c])),
         rms_db: core::array::from_fn(|c| load_f32(&m.rms_db[c])),
-        clipping: m.clipping.load(Relaxed),
+        // ? Read and clear in one step: the mixer only ever sets it.
+        clipping: m.clipping.swap(false, Relaxed),
     }
 }
 
 fn ms(d: Duration) -> f32 {
     d.as_secs_f32() * 1000.0
+}
+
+fn stream_facts(c: &StreamCounters) -> StreamFacts {
+    StreamFacts {
+        sample_rate: c.sample_rate.load(Relaxed),
+        channels: c.channels.load(Relaxed) as u16,
+        format: c.format.load(Relaxed) as u8,
+        frames_per_packet: c.frames_per_packet.load(Relaxed),
+        lost: c.lost.load(Relaxed),
+        late: c.late.load(Relaxed),
+        wrong_rate: c.wrong_rate.load(Relaxed),
+        unsupported: c.unsupported.load(Relaxed),
+        bad_payload: c.bad_payload.load(Relaxed),
+    }
+}
+
+fn tx_state(tx: &TxStream) -> TxState {
+    let s = tx.stats();
+    TxState {
+        packets: s.packets.load(Relaxed),
+        bytes: s.bytes.load(Relaxed),
+        send_errors: s.send_errors.load(Relaxed),
+        dropped_frames: u32::try_from(s.dropped_frames.load(Relaxed)).unwrap_or(u32::MAX),
+        max_tick_gap_us: s.max_tick_gap_us.load(Relaxed),
+    }
 }
 
 impl ControlApi for LocalControl {
@@ -1348,11 +1954,37 @@ impl ControlApi for LocalControl {
             .iter()
             .map(|s| StripState {
                 config: s.config,
-                link: s.state.clone(),
+                link: match s.net {
+                    Some(r) => g.incoming[usize::from(r)].state.clone(),
+                    None => s.state.clone(),
+                },
                 stream: match &s.link {
                     StripLink::Device(stream) => Some(stream.stats()),
-                    _ => None,
+                    StripLink::None => None,
                 },
+                network_in: s.net,
+            })
+            .collect();
+        let incoming = g
+            .incoming
+            .iter()
+            .map(|r| IncomingState {
+                stream: r.stream,
+                link: r.state.clone(),
+                facts: r
+                    .link
+                    .as_ref()
+                    .map(|l| stream_facts(&l.tuner.counters))
+                    .unwrap_or_default(),
+            })
+            .collect();
+        let outgoing = g
+            .outgoing
+            .iter()
+            .map(|r| OutgoingState {
+                stream: r.stream,
+                link: r.state.clone(),
+                tx: r.link.as_ref().map(|l| tx_state(&l.tx)),
             })
             .collect();
         let buses = g
@@ -1363,24 +1995,10 @@ impl ControlApi for LocalControl {
                 link: b.state.clone(),
                 stream: match &b.link {
                     BusLink::Device(stream) => Some(stream.stats()),
-                    _ => None,
+                    BusLink::None => None,
                 },
                 recording: b.recorder.as_ref().map(Recorder::state),
                 record_error: b.record_error.clone(),
-                tx: match &b.link {
-                    BusLink::Lan { tx, .. } => {
-                        let s = tx.stats();
-                        Some(TxState {
-                            packets: s.packets.load(Relaxed),
-                            bytes: s.bytes.load(Relaxed),
-                            send_errors: s.send_errors.load(Relaxed),
-                            dropped_frames: u32::try_from(s.dropped_frames.load(Relaxed))
-                                .unwrap_or(u32::MAX),
-                            max_tick_gap_us: s.max_tick_gap_us.load(Relaxed),
-                        })
-                    }
-                    _ => None,
-                },
             })
             .collect();
         let peers = g
@@ -1422,6 +2040,7 @@ impl ControlApi for LocalControl {
                     stream_name: s.name.as_str().to_owned(),
                     channels: s.channels,
                     sample_rate: s.sample_rate,
+                    format: s.format,
                     packets: s.packets,
                 })
                 .collect();
@@ -1433,6 +2052,8 @@ impl ControlApi for LocalControl {
             rx_port: self.shared.rx_port,
             strips,
             buses,
+            incoming,
+            outgoing,
             policy: PolicyState {
                 accept_any: g.policy.accept_any,
                 allowed: g.policy.manual.clone(),
@@ -1485,6 +2106,37 @@ impl ControlApi for LocalControl {
                 recorder_overruns: s.recorder_overruns.load(Relaxed),
                 rejected_commands: s.rejected_commands.load(Relaxed),
             },
+        })
+    }
+
+    fn spectrum(&self, source: AnalyzerSource) -> ControlResult<Spectrum> {
+        match source {
+            AnalyzerSource::Off => {}
+            AnalyzerSource::Strip(s) => {
+                strip_index(s.0)?;
+            }
+            AnalyzerSource::Bus(b) => {
+                bus_index(b.0)?;
+            }
+        }
+        let mut analyzer = lock(&self.shared.analyzer);
+        analyzer.last_asked = Instant::now();
+        if analyzer.source != source {
+            self.lock().send(EngineCommand::SetAnalyzer { source })?;
+            analyzer.source = source;
+            analyzer.flush();
+        }
+        let off = source == AnalyzerSource::Off;
+        let bins_db = if off {
+            vec![FLOOR_DB; SPECTRUM_BINS]
+        } else {
+            analyzer.read()
+        };
+        let gains = &self.shared.telemetry.analyzer_gain_db;
+        Ok(Spectrum {
+            source,
+            bins_db,
+            band_gain_db: core::array::from_fn(|k| if off { 0.0 } else { load_f32(&gains[k]) }),
         })
     }
 

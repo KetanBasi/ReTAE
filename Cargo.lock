@@ -485,6 +485,7 @@ dependencies = [
 name = "audio-types"
 version = "0.1.0"
 dependencies = [
+ "postcard",
  "serde",
  "serde_json",
  "toml",
