@@ -41,6 +41,8 @@ pub struct ViewState {
     pub narrow_open_strip: [bool; MAX_STRIPS],
     pub narrow_open_bus: [bool; MAX_BUSES],
     pub drawer: Option<Target>,
+    /// A drawer that was just opened: the console scrolls it into view once it is drawn.
+    pub reveal_drawer: Option<Target>,
     /// The full EQ view is open on this strip or bus; it replaces the layout until closed.
     pub eq_open: Option<Target>,
     /// Which band is selected in it.
@@ -90,6 +92,7 @@ impl Default for ViewState {
             narrow_open_strip: [false; MAX_STRIPS],
             narrow_open_bus: [false; MAX_BUSES],
             drawer: None,
+            reveal_drawer: None,
             eq_open: None,
             eq: EqUi::default(),
             net_all_in: false,
@@ -413,6 +416,7 @@ impl Ctx<'_> {
         } else {
             Some(t)
         };
+        self.view.reveal_drawer = self.view.drawer;
     }
 
     /// Switch to the full EQ view of a strip or bus.

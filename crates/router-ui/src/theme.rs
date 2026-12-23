@@ -96,7 +96,16 @@ pub fn zone_color(db: f32) -> Color32 {
 // !SECTION: Meter zones
 
 /// Make the whole application dark, with the palette above.
+/// Icons: `icon::GEAR` and friends are one-character strings, drawn by the Phosphor font that
+/// `apply` adds, so they go into any `Button::new` / `RichText` like text.
+pub use egui_phosphor::regular as icon;
+
 pub fn apply(ctx: &egui::Context) {
+    // ? The built-in fonts plus Phosphor as the first fallback. The icons live in the Private Use
+    // ? Area, so no letter of the other fonts is ever drawn from it.
+    let mut fonts = egui::FontDefinitions::default();
+    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+    ctx.set_fonts(fonts);
     // ? The screens paint their own dark surfaces. Following a light system theme would put dark
     // ? text on them, so the theme is fixed instead of following the system.
     ctx.set_theme(Theme::Dark);

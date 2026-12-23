@@ -4,8 +4,9 @@
 //!   socket on its inner edge. The meter is the card's background.
 //! * Drag from a source socket to a bus socket to make the send; drag onto a bus it already
 //!   feeds to remove it. Right-click a wire for its level; Shift+click or Ctrl+click removes it.
-//! * `▾` opens the card's drawer in place (sources, send faders, pan); "Inspector" opens the same
-//!   inspector the strips view uses, in a column on the right.
+//! * The down arrow opens the card's drawer in place (sources, send faders, pan); it unrolls and
+//!   the cards below move with it. "Inspector" opens the same inspector the strips view uses, in
+//!   a column on the right.
 //! * Drag a source card by its handle to reorder. RichMotion springs the other cards aside and
 //!   tilts the held card with the pointer; EcoReducedMotion moves them instantly.
 //!
@@ -15,7 +16,7 @@
 use crate::controls::{hslider, toggle_button};
 use crate::motion::{self, Spring};
 use crate::network::{Tone, bus_sends, worst};
-use crate::strips::{link_line, sink_picker, source_picker, truncate};
+use crate::strips::{PICKER_W, link_line, sink_picker, source_picker, truncate};
 use crate::theme;
 use crate::view::{Ctx, Target, bus_hint, bus_name, network_name};
 use crate::widgets::ShowSnapped as _;
@@ -57,9 +58,9 @@ pub const MIN_WIDTH: f32 = 2.0 * MIN_COL + MIN_WIRE_SPACE;
 /// What the Patchbay remembers between frames. UI only: none of it goes to the daemon.
 #[derive(Clone, Debug, Default)]
 pub struct PatchState {
-    /// Each source card's top edge, springing toward its slot.
-    tops: [Spring; MAX_STRIPS],
-    placed: [bool; MAX_STRIPS],
+    /// The motion of the source cards and of the bus cards.
+    strips: Cards<MAX_STRIPS>,
+    buses: Cards<MAX_BUSES>,
     /// The card being dragged by its handle, and where its top edge is.
     held: Option<usize>,
     held_top: f32,
@@ -73,6 +74,94 @@ pub struct PatchState {
     editing: Option<(Target, String)>,
     /// The visible part of the (sources, buses) columns last frame, scroll bars excluded.
     pub views: Option<(Rect, Rect)>,
+}
+
+/// The motion of one column of cards: where each card's top edge is, and how far each card's
+/// drawer is open. Strips and buses move the same way, so the two share this.
+#[derive(Clone, Debug)]
+struct Cards<const N: usize> {
+    /// Each card's top edge, springing toward its slot.
+    tops: [Spring; N],
+    placed: [bool; N],
+    /// How tall each card's drawer is right now, springing toward its full size or toward 0.
+    open: [Spring; N],
+    /// The slot each card was aiming at last frame, and the order that gave.
+    last_top: [f32; N],
+    last_order: Vec<usize>,
+}
+
+impl<const N: usize> Default for Cards<N> {
+    fn default() -> Self {
+        Self {
+            tops: [Spring::default(); N],
+            placed: [false; N],
+            open: [Spring::default(); N],
+            last_top: [0.0; N],
+            last_order: Vec::new(),
+        }
+    }
+}
+
+impl<const N: usize> Cards<N> {
+    /// Move every drawer toward open (`size` tall) or shut. `cards` is (card, wants it open).
+    /// True while one is still moving.
+    fn step_drawers(&mut self, cards: &[(usize, bool)], size: f32, springy: bool, dt: f32) -> bool {
+        let mut moving = false;
+        for &(i, want) in cards {
+            let target = if want { size } else { 0.0 };
+            if !self.placed[i] || !springy {
+                self.open[i].snap(target);
+            } else {
+                self.open[i].step(target, dt);
+                moving |= !self.open[i].settled(target);
+            }
+        }
+        moving
+    }
+
+    /// The card's height with its drawer as far open as it is now.
+    // ? Clamped: the spring overshoots by a few percent, and a drawer taller than its contents
+    // ? would show an empty strip under them.
+    fn height(&self, i: usize, size: f32) -> f32 {
+        CARD_H + self.open[i].pos.clamp(0.0, size)
+    }
+
+    /// Move every top edge toward its slot (`slots`, in `order`). The card in `held` is under the
+    /// pointer instead. True while one is still moving.
+    fn follow(
+        &mut self,
+        slots: &[(usize, f32)],
+        order: &[usize],
+        held: Option<(usize, f32)>,
+        springy: bool,
+        dt: f32,
+    ) -> bool {
+        // ? When only a drawer opened or shut, the order did not change and every slot moved by
+        // ? exactly what the drawer grew: the card is carried along by that amount so it keeps
+        // ? pace with the drawer above it. Without this the spring would lag behind and the
+        // ? card would sit on top of the opening drawer. A change of order (a card dropped, one
+        // ? shown or hidden) is NOT carried: that is what the spring is for.
+        let carry = self.last_order == order;
+        let mut moving = false;
+        for &(i, target) in slots {
+            if let Some((h, top)) = held.filter(|&(h, _)| h == i) {
+                debug_assert_eq!(h, i);
+                self.tops[i].snap(top);
+            } else if !self.placed[i] || !springy {
+                self.tops[i].snap(target);
+                self.placed[i] = true;
+            } else {
+                if carry {
+                    self.tops[i].pos += target - self.last_top[i];
+                }
+                self.tops[i].step(target, dt);
+                moving |= !self.tops[i].settled(target);
+            }
+            self.last_top[i] = target;
+        }
+        self.last_order = order.to_vec();
+        moving
+    }
 }
 
 impl PatchState {
@@ -92,21 +181,6 @@ fn drawer_h_strip(buses: usize) -> f32 {
 
 const DRAWER_H_BUS: f32 = 12.0 + 44.0 + 34.0;
 
-fn strip_h(cx: &Ctx<'_>, i: usize) -> f32 {
-    if cx.snap.ui.strips[i].expanded_in_cards {
-        CARD_H + drawer_h_strip(cx.visible_buses().len())
-    } else {
-        CARD_H
-    }
-}
-
-fn bus_h(cx: &Ctx<'_>, b: usize) -> f32 {
-    if cx.snap.ui.buses[b].expanded_in_cards {
-        CARD_H + DRAWER_H_BUS
-    } else {
-        CARD_H
-    }
-}
 // !SECTION: Sizes
 
 /// Is there room for the Patchbay at this width? (Inspector column included.)
@@ -307,7 +381,11 @@ fn wire_bar(ui: &mut Ui, cx: &mut Ctx<'_>, rect: Rect) {
     if cut.clicked() {
         disconnect(cx, s, b);
     }
-    if ui.small_button("x").on_hover_text("Close").clicked() {
+    if ui
+        .small_button(theme::icon::X)
+        .on_hover_text("Close")
+        .clicked()
+    {
         cx.view.patch.selected = None;
     }
 }
@@ -421,8 +499,24 @@ fn nearest_bus(buses: &[(u8, Pos2)], p: Pos2) -> Option<(u8, Pos2)> {
 fn source_column(ui: &mut Ui, cx: &mut Ctx<'_>, card_w: f32, sockets: &mut Vec<(u8, Pos2)>) {
     let shown = cx.view.strips_shown;
     let orders: Vec<u8> = cx.snap.ui.strips.iter().map(|c| c.card_order).collect();
+    let dt = ui.input(|i| i.stable_dt);
+    let springy = cx.gfx.card_spring_physics;
+    // * A drawer opens and shuts by growing or shrinking its card, so the cards below are carried
+    // * along instead of being overlapped.
+    let size = drawer_h_strip(cx.visible_buses().len());
+    let wants: Vec<(usize, bool)> = (0..shown)
+        .filter(|&i| !cx.strip_hidden(i))
+        .map(|i| (i, cx.snap.ui.strips[i].expanded_in_cards))
+        .collect();
+    let mut moving = cx.view.patch.strips.step_drawers(&wants, size, springy, dt);
     let heights: Vec<f32> = (0..MAX_STRIPS)
-        .map(|i| if i < shown { strip_h(cx, i) } else { 0.0 })
+        .map(|i| {
+            if i < shown && !cx.strip_hidden(i) {
+                cx.view.patch.strips.height(i, size)
+            } else {
+                0.0
+            }
+        })
         .collect();
     let height = |i: usize| heights[i];
     // ? A deleted strip has no card; its slot is left out of the order.
@@ -448,22 +542,9 @@ fn source_column(ui: &mut Ui, cx: &mut Ctx<'_>, card_w: f32, sockets: &mut Vec<(
     let (area, _) = ui.allocate_exact_size(vec2(card_w + SOCKET_GUTTER, content_h), Sense::hover());
 
     // Move every card toward its slot.
-    let dt = ui.input(|i| i.stable_dt);
-    let springy = cx.gfx.card_spring_physics;
-    let mut moving = false;
-    for &(i, target) in &tops {
-        let st = &mut cx.view.patch;
-        if held == Some(i) {
-            let top = st.held_top;
-            st.tops[i].snap(top);
-        } else if !st.placed[i] || !springy {
-            st.tops[i].snap(target);
-            st.placed[i] = true;
-        } else {
-            st.tops[i].step(target, dt);
-            moving |= !st.tops[i].settled(target);
-        }
-    }
+    let st = &mut cx.view.patch;
+    let held_at = held.map(|h| (h, st.held_top));
+    moving |= st.strips.follow(&tops, &display, held_at, springy, dt);
     if moving {
         // ? A spring that has not come to rest needs its next frame now; the governor's timer
         // ? may be 200 ms away. This ends by itself when every card is settled, and it only
@@ -479,9 +560,9 @@ fn source_column(ui: &mut Ui, cx: &mut Ctx<'_>, card_w: f32, sockets: &mut Vec<(
     }
     let mut dropped: Option<Vec<usize>> = None;
     for i in draw_order {
-        let top = cx.view.patch.tops[i].pos;
+        let top = cx.view.patch.strips.tops[i].pos;
         let rect = Rect::from_min_size(area.min + vec2(0.0, top), vec2(card_w, heights[i]));
-        let outcome = strip_card(ui, cx, i, rect, held == Some(i), sockets);
+        let outcome = strip_card(ui, cx, i, rect, held == Some(i), sockets, size);
         if outcome.dropped {
             dropped = Some(display.clone());
         }
@@ -673,7 +754,11 @@ fn word_toggle(ui: &mut Ui, text: &str, on: bool, color: Color32) -> egui::Respo
 }
 
 fn arrow_button(ui: &mut Ui, expanded: bool) -> egui::Response {
-    let arrow = if expanded { "⏶" } else { "⏷" };
+    let arrow = if expanded {
+        theme::icon::CARET_UP
+    } else {
+        theme::icon::CARET_DOWN
+    };
     ui.add(Button::new(RichText::new(arrow).size(12.0)).min_size(vec2(22.0, 22.0)))
 }
 
@@ -684,6 +769,7 @@ fn strip_card(
     rect: Rect,
     held: bool,
     sockets: &mut Vec<(u8, Pos2)>,
+    drawer_size: f32,
 ) -> CardOutcome {
     let n = i + 1;
     let cfg = cx.snap.strips[i].config;
@@ -725,7 +811,7 @@ fn strip_card(
     if handle.drag_started() {
         let st = &mut cx.view.patch;
         st.held = Some(i);
-        st.held_top = st.tops[i].pos;
+        st.held_top = st.strips.tops[i].pos;
     }
     if handle.dragged() && cx.view.patch.held == Some(i) {
         cx.view.patch.held_top += handle.drag_delta().y;
@@ -839,31 +925,38 @@ fn strip_card(
     }
     sockets.push((i as u8, at));
 
-    if expanded {
+    // ? Shown for as long as any of it is open, not only while `expanded` is set: the drawer
+    // ? slides shut after the arrow was clicked.
+    if rect.height() > CARD_H + 0.5 {
         let body = Rect::from_min_max(pos2(rect.min.x, header.max.y), rect.max);
-        strip_drawer(ui, cx, i, body);
+        strip_drawer(ui, cx, i, body, drawer_size);
     }
     outcome
 }
 
-fn strip_drawer(ui: &mut Ui, cx: &mut Ctx<'_>, i: usize, body: Rect) {
+fn strip_drawer(ui: &mut Ui, cx: &mut Ctx<'_>, i: usize, body: Rect, full_h: f32) {
     let n = i + 1;
     ui.painter().rect_filled(
         body.shrink2(vec2(0.0, 2.0)),
         CornerRadius::same(6),
         theme::INSET,
     );
+    // ? The contents are laid out at their full size and only the part inside `body` is drawn
+    // ? (and answers the pointer): the drawer unrolls downwards instead of squashing or spilling
+    // ? over the next card.
+    let full = Rect::from_min_size(body.min, vec2(body.width(), full_h));
     let mut d = ui.new_child(
         UiBuilder::new()
             .id_salt(("patch-strip-drawer", i))
-            .max_rect(body.shrink2(vec2(12.0, 8.0)))
+            .max_rect(full.shrink2(vec2(12.0, 8.0)))
             .layout(Layout::top_down(Align::LEFT)),
     );
+    d.set_clip_rect(body.intersect(ui.clip_rect()));
     d.spacing_mut().item_spacing = vec2(6.0, 4.0);
     d.spacing_mut().button_padding = vec2(4.0, 1.0);
     let ui = &mut d;
 
-    source_picker(ui, cx, i);
+    source_picker(ui, cx, i, PICKER_W);
     link_line(ui, &cx.snap.strips[i].link);
 
     let slider_w = (ui.available_width() - 76.0).clamp(140.0, 260.0);
@@ -998,25 +1091,46 @@ fn inspector_button(ui: &mut Ui, cx: &mut Ctx<'_>, t: Target, name: String) {
 fn bus_column(ui: &mut Ui, cx: &mut Ctx<'_>, card_w: f32, sockets: &mut Vec<(u8, Pos2)>) {
     // ? A deleted bus has no card.
     let visible = cx.visible_buses();
+    // * The same motion as the source cards: a drawer grows its card and the cards below glide
+    // * down with it, and a card that appears or goes away moves the others by spring.
+    let dt = ui.input(|i| i.stable_dt);
+    let springy = cx.gfx.card_spring_physics;
+    let wants: Vec<(usize, bool)> = visible
+        .iter()
+        .map(|&b| (b, cx.snap.ui.buses[b].expanded_in_cards))
+        .collect();
+    let mut moving = cx
+        .view
+        .patch
+        .buses
+        .step_drawers(&wants, DRAWER_H_BUS, springy, dt);
     let heights: Vec<f32> = (0..MAX_BUSES)
         .map(|b| {
             if visible.contains(&b) {
-                bus_h(cx, b)
+                cx.view.patch.buses.height(b, DRAWER_H_BUS)
             } else {
                 0.0
             }
         })
         .collect();
-    let content_h: f32 = visible.iter().map(|&b| heights[b] + GAP).sum::<f32>() + 32.0;
+    let tops = motion::slot_tops(&visible, &|b| heights[b], GAP);
+    let content_h = tops.last().map_or(0.0, |&(b, t)| t + heights[b] + GAP) + 32.0;
     let (area, _) = ui.allocate_exact_size(vec2(card_w + SOCKET_GUTTER, content_h), Sense::hover());
+    moving |= cx
+        .view
+        .patch
+        .buses
+        .follow(&tops, &visible, None, springy, dt);
+    if moving {
+        // ? See `source_column`: it ends by itself when every card is at rest.
+        ui.ctx().request_repaint();
+    }
     // The cards start one gutter in: their sockets are on the left edge.
     let left = area.min.x + SOCKET_GUTTER;
-    let mut y = 0.0;
     for &b in &visible {
-        let h = heights[b];
-        let rect = Rect::from_min_size(pos2(left, area.min.y + y), vec2(card_w, h));
+        let top = cx.view.patch.buses.tops[b].pos;
+        let rect = Rect::from_min_size(pos2(left, area.min.y + top), vec2(card_w, heights[b]));
         bus_card(ui, cx, b, rect, sockets);
-        y += h + GAP;
     }
     if cx.can_add_bus() {
         let rect = Rect::from_min_size(pos2(left, area.max.y - 28.0), vec2(28.0, 24.0));
@@ -1120,22 +1234,26 @@ fn bus_card(ui: &mut Ui, cx: &mut Ctx<'_>, b: usize, rect: Rect, sockets: &mut V
     );
     sockets.push((b as u8, at));
 
-    if expanded {
+    // ? As on a source card: drawn while any of it is open, laid out at full size, clipped to
+    // ? the part that is open.
+    if rect.height() > CARD_H + 0.5 {
         let body = Rect::from_min_max(pos2(rect.min.x, header.max.y), rect.max);
         ui.painter().rect_filled(
             body.shrink2(vec2(0.0, 2.0)),
             CornerRadius::same(6),
             theme::INSET,
         );
+        let full = Rect::from_min_size(body.min, vec2(body.width(), DRAWER_H_BUS));
         let mut d = ui.new_child(
             UiBuilder::new()
                 .id_salt(("patch-bus-drawer", b))
-                .max_rect(body.shrink2(vec2(12.0, 8.0)))
+                .max_rect(full.shrink2(vec2(12.0, 8.0)))
                 .layout(Layout::top_down(Align::LEFT)),
         );
+        d.set_clip_rect(body.intersect(ui.clip_rect()));
         d.spacing_mut().item_spacing = vec2(6.0, 4.0);
         d.spacing_mut().button_padding = vec2(4.0, 1.0);
-        sink_picker(&mut d, cx, b);
+        sink_picker(&mut d, cx, b, PICKER_W);
         link_line(&mut d, &cx.snap.buses[b].link);
         inspector_button(
             &mut d,

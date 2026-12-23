@@ -12,6 +12,7 @@ platform-io.workspace = true
 app-core.workspace = true
 egui.workspace = true
 eframe.workspace = true
+egui-phosphor.workspace = true
 
 [dev-dependencies]
 egui_kittest.workspace = true

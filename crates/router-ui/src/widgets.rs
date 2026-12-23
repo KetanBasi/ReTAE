@@ -57,6 +57,35 @@ fn scale_y(rect: Rect, pad: f32, db: f32) -> f32 {
 }
 
 // SECTION: Fader
+/// What one notch of the mouse wheel does to a fader, in dB.
+pub const WHEEL_DB: f32 = 3.0;
+/// egui reports one wheel line as this many points on a desktop (`InputOptions::line_scroll_speed`).
+const POINTS_PER_NOTCH: f32 = 40.0;
+
+/// Whole wheel notches over `response` this frame (up is positive). The part of a notch not yet
+/// scrolled is kept for the next frame, so a touch pad's tiny steps add up. The scroll is used up
+/// here, or the scroll area around the fader would move as well.
+// ? `raw_scroll_delta`, not the smoothed one: the smoothed delta is spread over several frames
+// ? and would be counted again each time.
+pub fn wheel_notches(ui: &Ui, response: &Response) -> i32 {
+    if !response.hovered() {
+        return 0;
+    }
+    let id = response.id.with("wheel-rest");
+    let delta = ui.input(|i| i.raw_scroll_delta.y);
+    if delta == 0.0 {
+        return 0;
+    }
+    ui.input_mut(|i| {
+        i.raw_scroll_delta = Vec2::ZERO;
+        i.smooth_scroll_delta = Vec2::ZERO;
+    });
+    let total = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0) + delta;
+    let whole = (total / POINTS_PER_NOTCH).trunc();
+    ui.data_mut(|d| d.insert_temp(id, total - whole * POINTS_PER_NOTCH));
+    whole as i32
+}
+
 /// A vertical fader with its value written on the cap. Drag (from anywhere on it) to move,
 /// double-click for 0 dB, right-click to type. `grab` is the handle height: 44 px on touch
 /// screens. `changed()` is set when `db` was modified.
@@ -74,6 +103,13 @@ pub fn fader(
     let travel = (rect.height() - grab).max(1.0);
 
     adjust(ui, &mut response, db, &GAIN, vec2(0.0, travel), Keys::All);
+    // * The wheel moves the gain WHEEL_DB per notch (up is louder), a touch pad in steps of the
+    // * same size once it has scrolled a notch's worth.
+    let notches = wheel_notches(ui, &response);
+    if notches != 0 {
+        *db = GAIN.clamp(*db + WHEEL_DB * notches as f32);
+        response.mark_changed();
+    }
     controls::type_on_right_click(ui, &mut response, label, title, db, &GAIN);
     response.widget_info(|| WidgetInfo::slider(true, f64::from(*db), label));
 

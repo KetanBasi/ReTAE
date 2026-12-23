@@ -4,7 +4,7 @@
 
 use crate::controls::{self, Keys, adjust, control_area};
 use crate::network::{bus_sends, worst};
-use crate::strips::{send_popup, truncate};
+use crate::strips::{send_popup, sink_picker, source_picker, truncate};
 use crate::theme;
 use crate::view::{Ctx, bus_hint, bus_name, network_name};
 use crate::widgets::ShowSnapped as _;
@@ -14,6 +14,8 @@ use audio_types::RouteSend;
 use egui::{Color32, CornerRadius, Sense, Stroke, StrokeKind, Ui, WidgetType, vec2};
 
 const CELL: egui::Vec2 = egui::vec2(58.0, 30.0);
+/// The width of the device box beside a strip's row.
+const MATRIX_PICKER_W: f32 = 150.0;
 /// Pixels of drag from the bottom of the gain range to the top: 0.3 dB per pixel (Shift = fine).
 const DRAG_TRAVEL: f32 = 240.0;
 
@@ -26,6 +28,15 @@ pub fn matrix(ui: &mut Ui, cx: &mut Ctx<'_>) {
             egui::Grid::new("routing-matrix")
                 .spacing([4.0, 4.0])
                 .show(ui, |ui| {
+                    // * The devices sit where the routes start and end: an input's beside its
+                    // * row, an output's above its column.
+                    ui.label("");
+                    ui.label("");
+                    for &b in &buses {
+                        sink_picker(ui, cx, b, CELL.x);
+                    }
+                    ui.end_row();
+                    ui.label("");
                     ui.label("");
                     for &b in &buses {
                         let (rect, r) = ui.allocate_exact_size(vec2(CELL.x, 32.0), Sense::hover());
@@ -73,6 +84,7 @@ pub fn matrix(ui: &mut Ui, cx: &mut Ctx<'_>) {
                                     .on_hover_text(format!("Fed by the network stream {stream}"));
                             }
                         });
+                        source_picker(ui, cx, i, MATRIX_PICKER_W);
                         for &b in &buses {
                             cell(ui, cx, i, b);
                         }

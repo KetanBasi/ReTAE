@@ -17,14 +17,16 @@ use crate::{eq_view, fx, widgets};
 use app_core::types::{Command, LinkState};
 use audio_types::{SinkEndpoint, SourceEndpoint};
 use egui::{
-    Align, Button, Color32, ComboBox, Layout, RichText, Sense, Ui, UiBuilder, WidgetType, vec2,
+    Align, Button, Color32, ComboBox, Layout, Rect, RichText, Sense, Ui, UiBuilder, WidgetType,
+    vec2,
 };
 
 pub const DRAWER_W: f32 = 260.0;
 /// Keeps the drawer's slider names apart from the same sliders in a knob popup.
 const DRAWER_SCOPE: &str = "Inspector ";
 
-pub fn drawer(ui: &mut Ui, cx: &mut Ctx<'_>, t: Target, height: f32) {
+/// Draws the drawer and returns the room it takes.
+pub fn drawer(ui: &mut Ui, cx: &mut Ctx<'_>, t: Target, height: f32) -> Rect {
     let width = if cx.narrow {
         ui.available_width().max(DRAWER_W)
     } else {
@@ -51,13 +53,14 @@ pub fn drawer(ui: &mut Ui, cx: &mut Ctx<'_>, t: Target, height: f32) {
             Target::Strip(i) => strip_inspector(ui, cx, i),
             Target::Bus(i) => bus_inspector(ui, cx, i),
         });
+    rect
 }
 
 fn title(ui: &mut Ui, cx: &mut Ctx<'_>, text: String) {
     ui.horizontal(|ui| {
         ui.heading(text);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let close = ui.add(Button::new("x").small());
+            let close = ui.add(Button::new(crate::theme::icon::X).small());
             widgets::name(&close, WidgetType::Button, "Close inspector");
             if close.clicked() {
                 cx.view.drawer = None;

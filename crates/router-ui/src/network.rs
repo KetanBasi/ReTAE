@@ -266,9 +266,13 @@ fn tick(ui: &mut Ui, name: String, value: &mut bool, width: f32) -> Response {
 
 fn clear_button(ui: &mut Ui, name: String) -> bool {
     let b = ui.add(
-        Button::new(RichText::new("x").size(11.0).color(theme::TEXT_WEAK))
-            .min_size(vec2(18.0, FIELD_H))
-            .frame(false),
+        Button::new(
+            RichText::new(theme::icon::X)
+                .size(12.0)
+                .color(theme::TEXT_WEAK),
+        )
+        .min_size(vec2(18.0, FIELD_H))
+        .frame(false),
     );
     widgets::name(&b, WidgetType::Button, name);
     b.on_hover_text("Clear this row").clicked()
@@ -1259,7 +1263,7 @@ fn packet_cell(ui: &mut Ui, n: usize, config: &mut LanTxConfig, width: f32) {
 /// The rarely needed settings, in a small panel inside the window.
 fn advanced_cell(ui: &mut Ui, n: usize, config: &mut LanTxConfig) {
     let b = ui.add(
-        Button::new(RichText::new("...").size(12.0))
+        Button::new(RichText::new(theme::icon::SLIDERS_HORIZONTAL).size(13.0))
             .min_size(vec2(20.0, FIELD_H))
             .frame(false),
     );

@@ -836,6 +836,194 @@ fn the_inspector_name_box_follows_outside_changes_and_keeps_typing_through_refre
     assert_eq!(box_text(&h, "Strip name 1"), "Stage");
 }
 
+// SECTION: Folded columns, wheel, drawers, device boxes
+#[test]
+fn the_wheel_moves_a_fader_three_db_a_notch() {
+    let (fake, mut h) = expert();
+    let start = fake.snapshot_now().strips[0].config.gain_db;
+    let c = h.get_by_label("Fader strip 1").rect().center();
+    pointer(&mut h, Event::PointerMoved(c));
+    fake.clear_commands();
+    for (notches, up) in [(1.0_f32, true), (2.0, false)] {
+        pointer(
+            &mut h,
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0.0, if up { notches } else { -notches }),
+                modifiers: Modifiers::NONE,
+            },
+        );
+        h.run_steps(2);
+    }
+    let got = strip_gains(&fake, 0);
+    assert_eq!(
+        got,
+        vec![start + 3.0, start - 3.0],
+        "up one notch, down two"
+    );
+}
+
+#[test]
+fn a_touch_pad_scrolls_a_fader_in_the_same_steps() {
+    let (fake, mut h) = expert();
+    let start = fake.snapshot_now().strips[0].config.gain_db;
+    let c = h.get_by_label("Fader strip 1").rect().center();
+    pointer(&mut h, Event::PointerMoved(c));
+    fake.clear_commands();
+    // Ten small scrolls of 12 points are 120 points: three whole notches (40 points each).
+    for _ in 0..10 {
+        pointer(
+            &mut h,
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, 12.0),
+                modifiers: Modifiers::NONE,
+            },
+        );
+    }
+    h.run_steps(2);
+    let last = strip_gains(&fake, 0).last().copied();
+    assert_eq!(last, Some(start + 9.0), "{:?}", strip_gains(&fake, 0));
+}
+
+#[test]
+fn folded_columns_keep_the_same_places_with_or_without_a_network_tag() {
+    let (fake, mut h) = expert();
+    fake.edit(|s| {
+        s.incoming[0].stream = Some(desk_row(0));
+        s.strips[0].network_in = Some(0);
+    });
+    advance(&mut h, 1.0);
+    h.get_by_label("Collapse strip 1").click();
+    h.run_steps(3);
+    h.get_by_label("Collapse strip 2").click();
+    h.run_steps(3);
+    // Strip 1 is fed by the network and has the tag; strip 2 does not.
+    assert!(h.query_by_label("Open network view for strip 1").is_some());
+    assert!(h.query_by_label("Open network view for strip 2").is_none());
+    for what in ["Level", "Mono", "Solo", "Mute"] {
+        let a = h.get_by_label(&format!("{what} strip 1")).rect().top();
+        let b = h.get_by_label(&format!("{what} strip 2")).rect().top();
+        assert_eq!(a, b, "{what} sits lower in the folded column with a tag");
+    }
+    // The order is the open column's: Mono, Solo, Mute from the top, the tag above them.
+    let top = |h: &H, name: &str| h.get_by_label(name).rect().top();
+    assert!(top(&h, "Open network view for strip 1") < top(&h, "Mono strip 1"));
+    assert!(top(&h, "Mono strip 1") < top(&h, "Solo strip 1"));
+    assert!(top(&h, "Solo strip 1") < top(&h, "Mute strip 1"));
+    assert!(top(&h, "Mute strip 1") < top(&h, "Level strip 1"));
+    // A folded Mono button works.
+    fake.clear_commands();
+    h.get_by_label("Mono strip 2").click();
+    h.run_steps(2);
+    assert!(
+        fake.commands()
+            .iter()
+            .any(|c| matches!(c, Command::StripMode { strip: 1, .. })),
+        "{:?}",
+        fake.commands()
+    );
+    // The device box is at the top of the column, above Mono.
+    let combos: Vec<_> = h
+        .query_all_by_role(egui::accesskit::Role::ComboBox)
+        .map(|n| n.rect())
+        .filter(|r| r.center().x < 60.0)
+        .collect();
+    assert_eq!(combos.len(), 1, "one device box in strip 1's pillar");
+    assert!(combos[0].bottom() <= top(&h, "Mono strip 1"));
+}
+
+#[test]
+fn the_matrix_has_a_device_box_for_every_input_and_output() {
+    let fake = FakeDaemon::new();
+    fake.edit(|s| {
+        s.ui.mode = UiMode::Expert;
+        s.ui.layout = LayoutMode::Matrix;
+    });
+    let mut h = harness_sized(&fake, 1200.0, 720.0);
+    h.run_steps(3);
+    let boxes: Vec<_> = h
+        .query_all_by_role(egui::accesskit::Role::ComboBox)
+        .map(|n| n.rect())
+        .collect();
+    let cell = h.get_by_label("Route strip 1 to bus 1").rect();
+    let inputs = boxes.iter().filter(|r| r.right() <= cell.left()).count();
+    let outputs = boxes.iter().filter(|r| r.bottom() <= cell.top()).count();
+    let (strips, buses) = (fake.snapshot_now().ui.strips.len(), 3);
+    assert!(
+        inputs >= 4,
+        "a box left of each shown strip, got {inputs} of {strips}"
+    );
+    assert!(outputs >= buses, "a box above each bus, got {outputs}");
+}
+
+#[test]
+fn opening_a_strips_inspector_scrolls_it_into_view() {
+    let (_fake, mut h) = {
+        let fake = FakeDaemon::new();
+        fake.edit(|s| s.ui.mode = UiMode::Expert);
+        let h = harness_sized(&fake, 640.0, 720.0);
+        (fake, h)
+    };
+    let screen = h.ctx.screen_rect();
+    h.get_by_label("Open inspector strip 3").click();
+    h.run_steps(8);
+    let drawer = h.get_by_label("Inspector strip 3").rect();
+    assert!(
+        drawer.right() <= screen.right() + 1.0 && drawer.left() >= screen.left(),
+        "the inspector is cut off: {drawer:?} in {screen:?}"
+    );
+}
+
+#[test]
+fn a_card_that_opens_pushes_the_next_one_down_smoothly() {
+    for (arrow, first, second, label) in [
+        (
+            "Expand card strip 1",
+            "Output socket strip 1",
+            "Output socket strip 2",
+            "strip",
+        ),
+        (
+            "Expand card bus 1",
+            "Input socket bus 1",
+            "Input socket bus 2",
+            "bus",
+        ),
+    ] {
+        let (_fake, mut h) = patchbay();
+        h.run_steps(3);
+        let gap = |h: &H| {
+            h.get_by_label(second).rect().center().y - h.get_by_label(first).rect().center().y
+        };
+        let before = gap(&h);
+        h.get_by_label(arrow).click();
+        let mut seen = Vec::new();
+        for _ in 0..120 {
+            h.step();
+            seen.push(gap(&h));
+        }
+        let after = *seen.last().unwrap();
+        assert!(after > before + 60.0, "{label}: {before} -> {after}");
+        // Never closer than before (the next card is not run over), and it gets there by
+        // growing over several frames, not in one jump.
+        assert!(
+            seen.iter().all(|&g| g >= before - 0.5),
+            "{label}: the next card overlapped the open one: {seen:?}"
+        );
+        let distinct = seen
+            .iter()
+            .filter(|&&g| g > before + 2.0 && g < after - 2.0)
+            .count();
+        assert!(
+            distinct >= 4,
+            "{label}: it jumped, {distinct} in-between frames"
+        );
+    }
+}
+
+// !SECTION: Folded columns, wheel, drawers, device boxes
+
 /// A symbol egui's built-in fonts lack is drawn as an empty box, which no widget test notices.
 #[test]
 fn every_symbol_in_the_ui_code_has_a_glyph() {

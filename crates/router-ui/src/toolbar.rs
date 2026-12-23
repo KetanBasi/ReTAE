@@ -386,7 +386,11 @@ fn profile_menu(ui: &mut Ui, cx: &mut Ctx<'_>) {
                     cx.out.send(Command::LoadProfile { name: p.clone() });
                     ui.close();
                 }
-                if ui.small_button("x").on_hover_text("Delete").clicked() {
+                if ui
+                    .small_button(crate::theme::icon::TRASH)
+                    .on_hover_text("Delete")
+                    .clicked()
+                {
                     cx.out.send(Command::DeleteProfile { name: p.clone() });
                 }
             });

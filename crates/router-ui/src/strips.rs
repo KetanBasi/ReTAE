@@ -106,10 +106,15 @@ pub fn console(ui: &mut Ui, cx: &mut Ctx<'_>) {
         return;
     }
     let height = (avail - bar).clamp(MIN_COLUMN_H, MAX_COLUMN_H);
+    // * Columns stop growing at `MAX_COLUMN_H`; the spare height is split above and below them,
+    // * so the console sits in the middle of the window and not stuck to the toolbar with a
+    // * blank band under it.
+    let spare = ((avail - bar - height) / 2.0).max(0.0).floor();
     egui::ScrollArea::both()
         .id_salt("console")
         .auto_shrink([false, false])
         .show_snapped(ui, |ui| {
+            ui.add_space(spare);
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 strips_part(ui, cx, height);
@@ -141,6 +146,20 @@ fn reveal_added(ui: &Ui, cx: &mut Ctx<'_>, t: Target, column: Rect, plus: Option
     }
 }
 
+/// A drawer that was just opened scrolls into view with its column, the same way an added column
+/// does: the view moves only as far as it must, and not at all when everything is in sight.
+fn reveal_drawer(ui: &Ui, cx: &mut Ctx<'_>, t: Target, wanted: Rect) {
+    if cx.view.reveal_drawer != Some(t) {
+        return;
+    }
+    cx.view.reveal_drawer = None;
+    let view = ui.clip_rect();
+    let band = Rect::from_x_y_ranges(wanted.x_range(), view.y_range());
+    if !view.contains_rect(band) {
+        ui.scroll_to_rect(band.expand2(vec2(4.0, 0.0)), None);
+    }
+}
+
 fn strips_part(ui: &mut Ui, cx: &mut Ctx<'_>, height: f32) {
     let visible = cx.visible_strips();
     let mut last_column = None;
@@ -159,7 +178,8 @@ fn strips_part(ui: &mut Ui, cx: &mut Ctx<'_>, height: f32) {
             added = Some((i, rect));
         }
         if !cx.narrow && cx.view.drawer == Some(Target::Strip(i as u8)) {
-            crate::inspector::drawer(ui, cx, Target::Strip(i as u8), height);
+            let drawer = crate::inspector::drawer(ui, cx, Target::Strip(i as u8), height);
+            reveal_drawer(ui, cx, Target::Strip(i as u8), rect.union(drawer));
         }
     }
     let mut plus = None;
@@ -203,7 +223,8 @@ fn buses_part(ui: &mut Ui, cx: &mut Ctx<'_>, height: f32) {
             added = Some((i, rect));
         }
         if !cx.narrow && cx.view.drawer == Some(Target::Bus(i as u8)) {
-            crate::inspector::drawer(ui, cx, Target::Bus(i as u8), height);
+            let drawer = crate::inspector::drawer(ui, cx, Target::Bus(i as u8), height);
+            reveal_drawer(ui, cx, Target::Bus(i as u8), rect.union(drawer));
         }
     }
     let mut plus = None;
@@ -272,7 +293,10 @@ fn header(ui: &mut Ui, cx: &mut Ctx<'_>, t: Target, title: &str) {
         pos2(right.min.x - 2.0, row.max.y),
     );
 
-    let c = ui.put(left, Button::new("«").frame(false));
+    let c = ui.put(
+        left,
+        Button::new(theme::icon::CARET_DOUBLE_LEFT).frame(false),
+    );
     widgets::name(&c, WidgetType::Button, format!("Collapse {kind} {n}"));
     if c.on_hover_text("Fold into a narrow pillar").clicked() {
         match t {
@@ -291,7 +315,7 @@ fn header(ui: &mut Ui, cx: &mut Ctx<'_>, t: Target, title: &str) {
     }
     let more = ui.put(
         right,
-        Button::new("...")
+        Button::new(theme::icon::GEAR)
             .frame(false)
             .selected(cx.view.drawer == Some(t)),
     );
@@ -470,7 +494,7 @@ fn eq_cell(
         pos2(cell.center().x - 20.0, cell.top() + 12.0),
         vec2(40.0, KNOB_D),
     );
-    // ? The switch alone decides the look: blue and glowing while the equaliser is on (even
+    // ? The switch alone decides the look: blue and filled while the equaliser is on (even
     // ? flat: it is running), plain white-ish while it is off, whatever bands are stored.
     let lit = *eq_on;
     let text = RichText::new("EQ")
@@ -484,17 +508,6 @@ fn eq_cell(
         button = button.fill(theme::ACCENT.gamma_multiply(0.18));
     }
     let r = ui.put(rect, button);
-    if lit {
-        // The glow: two fainter outlines around the button.
-        for (grow, alpha) in [(2.0_f32, 0.35_f32), (4.0, 0.15)] {
-            ui.painter().rect_stroke(
-                r.rect.expand(grow),
-                CornerRadius::same(5),
-                Stroke::new(1.5_f32, theme::ACCENT.gamma_multiply(alpha)),
-                StrokeKind::Outside,
-            );
-        }
-    }
     widgets::name(&r, WidgetType::Button, format!("EQ {kind} {n}"));
     ui.painter().text(
         pos2(cell.center().x, cell.bottom()),
@@ -1175,13 +1188,14 @@ fn strip_column(ui: &mut Ui, cx: &mut Ctx<'_>, i: usize, height: f32) {
                 mute: cfg.mute,
                 solo: Some(cfg.solo),
                 channels: cfg.channels,
+                mode: cfg.mode,
             },
         );
         return;
     }
 
     header(ui, cx, Target::Strip(i as u8), cfg.label.as_str());
-    source_picker(ui, cx, i);
+    source_picker(ui, cx, i, PICKER_W);
     strip_status(ui, cx, i);
 
     strip_pad(ui, cx, i, &cfg);
@@ -1272,9 +1286,14 @@ struct Pillar<'a> {
     /// Buses have no solo.
     solo: Option<bool>,
     channels: u8,
+    mode: ChannelMode,
 }
 
-/// The collapsed column: expand, Mute, Solo, a vertical meter and the name written upwards.
+/// The place of the network tag in a pillar: reserved whether or not the tag is there.
+const PILLAR_NET_H: f32 = 15.0;
+
+/// The collapsed column: expand, device, network tag, Mono, Solo, Mute, a vertical meter and the
+/// name written upwards.
 fn pillar(ui: &mut Ui, cx: &mut Ctx<'_>, p: &Pillar<'_>) {
     let (kind, idx, n) = match p.t {
         Target::Strip(i) => ("strip", usize::from(i), usize::from(i) + 1),
@@ -1282,12 +1301,69 @@ fn pillar(ui: &mut Ui, cx: &mut Ctx<'_>, p: &Pillar<'_>) {
     };
     let size = vec2(PILLAR_W - 4.0, 20.0);
     ui.spacing_mut().button_padding = vec2(1.0, 1.0);
-    let e = ui.add(Button::new("»").min_size(size).frame(false));
+    let e = ui.add(
+        Button::new(theme::icon::CARET_DOUBLE_RIGHT)
+            .min_size(size)
+            .frame(false),
+    );
     widgets::name(&e, WidgetType::Button, format!("Expand {kind} {n}"));
     if e.on_hover_text(p.label).clicked() {
         match p.t {
             Target::Strip(_) => cx.toggle_strip_collapsed(idx),
             Target::Bus(_) => cx.toggle_bus_collapsed(idx),
+        }
+    }
+    // * Top to bottom the same things in the same order as the open column: the device, the
+    // * network tag, then Mono, Solo, Mute (a bus has no Solo, a strip's tag may be absent but its
+    // * place stays, so every pillar's meter starts at the same height).
+    match p.t {
+        Target::Strip(_) => source_picker(ui, cx, idx, size.x),
+        Target::Bus(_) => sink_picker(ui, cx, idx, size.x),
+    }
+    let streams = match p.t {
+        Target::Strip(_) => strip_feed(cx, idx).into_iter().collect(),
+        Target::Bus(_) => bus_sends(cx.snap, idx),
+    };
+    let (slot_rect, _) = ui.allocate_exact_size(vec2(size.x, PILLAR_NET_H), Sense::hover());
+    if !streams.is_empty() {
+        // ? Not `ui.put`: that would take the room a second time and push everything down.
+        let mut place = slot(ui, slot_rect, "net-tag", Layout::top_down(Align::Center));
+        let tag = place.add(
+            Button::new(
+                RichText::new("Net")
+                    .size(10.0)
+                    .color(worst(&streams).color()),
+            )
+            .min_size(slot_rect.size())
+            .fill(theme::INSET),
+        );
+        widgets::name(
+            &tag,
+            WidgetType::Button,
+            format!("Open network view for {kind} {n}"),
+        );
+        let names: Vec<&str> = streams.iter().map(|(name, _)| name.as_str()).collect();
+        if tag
+            .on_hover_text(format!("Network stream: {}", names.join(", ")))
+            .clicked()
+        {
+            cx.open_network();
+        }
+    }
+    if let Some(mode) = mono_button(ui, &format!("Mono {kind} {n}"), p.mode, size) {
+        cx.out.send(match p.t {
+            Target::Strip(i) => Command::StripMode { strip: i, mode },
+            Target::Bus(i) => Command::BusMode { bus: i, mode },
+        });
+    }
+    if let (Some(solo), Target::Strip(i)) = (p.solo, p.t) {
+        let s = ui.add(toggle_button("Solo", solo, theme::SOLO, size));
+        widgets::name(&s, WidgetType::Button, format!("Solo {kind} {n}"));
+        if s.clicked() {
+            cx.out.send(Command::StripSolo {
+                strip: i,
+                solo: !solo,
+            });
         }
     }
     let m = ui.add(toggle_button("Mute", p.mute, theme::MUTE, size));
@@ -1306,44 +1382,6 @@ fn pillar(ui: &mut Ui, cx: &mut Ctx<'_>, p: &Pillar<'_>) {
     }
     if m.secondary_clicked() {
         cx.toggle_drawer(p.t);
-    }
-    if let (Some(solo), Target::Strip(i)) = (p.solo, p.t) {
-        let s = ui.add(toggle_button("Solo", solo, theme::SOLO, size));
-        widgets::name(&s, WidgetType::Button, format!("Solo {kind} {n}"));
-        if s.clicked() {
-            cx.out.send(Command::StripSolo {
-                strip: i,
-                solo: !solo,
-            });
-        }
-    }
-    // A collapsed column still says that the network is involved.
-    let streams = match p.t {
-        Target::Strip(_) => strip_feed(cx, idx).into_iter().collect(),
-        Target::Bus(_) => bus_sends(cx.snap, idx),
-    };
-    if !streams.is_empty() {
-        let tag = ui.add(
-            Button::new(
-                RichText::new("Net")
-                    .size(10.0)
-                    .color(worst(&streams).color()),
-            )
-            .min_size(vec2(size.x, 15.0))
-            .fill(theme::INSET),
-        );
-        widgets::name(
-            &tag,
-            WidgetType::Button,
-            format!("Open network view for {kind} {n}"),
-        );
-        let names: Vec<&str> = streams.iter().map(|(name, _)| name.as_str()).collect();
-        if tag
-            .on_hover_text(format!("Network stream: {}", names.join(", ")))
-            .clicked()
-        {
-            cx.open_network();
-        }
     }
     ui.add_space(2.0);
     let meter_h = (ui.available_height() * 0.6).max(60.0);
@@ -1441,13 +1479,14 @@ fn bus_column(ui: &mut Ui, cx: &mut Ctx<'_>, i: usize, height: f32) {
                 mute: cfg.mute,
                 solo: None,
                 channels: cfg.channels,
+                mode: cfg.mode,
             },
         );
         return;
     }
 
     header(ui, cx, Target::Bus(i as u8), &title);
-    sink_picker(ui, cx, i);
+    sink_picker(ui, cx, i, PICKER_W);
     bus_status(ui, cx, i);
     bus_summary(ui, cx, i);
     bus_knobs(ui, cx, i);
@@ -1456,7 +1495,12 @@ fn bus_column(ui: &mut Ui, cx: &mut Ctx<'_>, i: usize, height: f32) {
 // !SECTION: Bus
 
 // SECTION: Pickers
-pub(crate) fn source_picker(ui: &mut Ui, cx: &mut Ctx<'_>, i: usize) {
+/// The width of a picker that has a whole strip column to itself.
+pub(crate) const PICKER_W: f32 = STRIP_W - 14.0;
+/// A picker narrower than this shows an icon instead of the device's name.
+const COMPACT_PICKER_W: f32 = 50.0;
+
+pub(crate) fn source_picker(ui: &mut Ui, cx: &mut Ctx<'_>, i: usize, width: f32) {
     let cfg = cx.snap.strips[i].config;
     let current = cfg.source;
     // A network row replaces the device source, so "no source" would be wrong there.
@@ -1468,9 +1512,15 @@ pub(crate) fn source_picker(ui: &mut Ui, cx: &mut Ctx<'_>, i: usize) {
     };
     let mut chosen: Option<(SourceEndpoint, u8)> = None;
     let caps = cx.snap.capabilities;
+    // ? A pillar has room for an icon only; the full name is the hover text.
+    let shown = if width < COMPACT_PICKER_W {
+        theme::icon::MICROPHONE.to_owned()
+    } else {
+        text.clone()
+    };
     let r = ComboBox::from_id_salt(("source", i))
-        .selected_text(text.clone())
-        .width(STRIP_W - 14.0)
+        .selected_text(shown)
+        .width(width)
         .truncate()
         .show_ui(ui, |ui| {
             let mut pick = |ui: &mut Ui, label: String, src: SourceEndpoint, ch: u8| {
@@ -1567,15 +1617,20 @@ pub(crate) fn source_picker(ui: &mut Ui, cx: &mut Ctx<'_>, i: usize) {
     }
 }
 
-pub(crate) fn sink_picker(ui: &mut Ui, cx: &mut Ctx<'_>, b: usize) {
+pub(crate) fn sink_picker(ui: &mut Ui, cx: &mut Ctx<'_>, b: usize, width: f32) {
     let cfg = cx.snap.buses[b].config;
     let current = cfg.sink;
     let text = describe_sink(&current, cx.devices);
     let mut chosen: Option<(SinkEndpoint, u8)> = None;
     let caps = cx.snap.capabilities;
+    let shown = if width < COMPACT_PICKER_W {
+        theme::icon::SPEAKER_HIGH.to_owned()
+    } else {
+        text.clone()
+    };
     let r = ComboBox::from_id_salt(("sink", b))
-        .selected_text(text.clone())
-        .width(STRIP_W - 14.0)
+        .selected_text(shown)
+        .width(width)
         .truncate()
         .show_ui(ui, |ui| {
             let mut pick = |ui: &mut Ui, label: String, sink: SinkEndpoint, ch: u8| {
