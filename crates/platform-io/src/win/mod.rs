@@ -50,8 +50,13 @@ pub struct WasapiOptions {
 impl Default for WasapiOptions {
     fn default() -> Self {
         Self {
-            output_target_ms: 8.0,
-            low_latency: true,
+            // ? Shared mode normally moves 10 ms at a time and was seen up to 18 ms apart, so
+            // ? the queue has to be longer than that.
+            output_target_ms: 30.0,
+            // !! Off: the smallest `IAudioClient3` period is not safe on every driver. Virtual
+            // !! Audio Cable offers 1 ms and then delivered 51,400 frames a second instead of
+            // !! 48,000, with over 2,000 breaks in 11 s; at 10 ms it delivered 47,997.
+            low_latency: false,
             exclusive: false,
         }
     }

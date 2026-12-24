@@ -1,6 +1,6 @@
 # Master Implementation Plan (`PLAN.md`) — v2
 
-**Project:** Cross-platform, low-latency LAN audio router & mixer. A full **VoiceMeeter replacement** (not a companion app) that also **speaks VBAN** so it interoperates with VoiceMeeter on other machines.
+**Project:** ReTAE (Reroute & Tune Audio Engine). Cross-platform, low-latency LAN audio router & mixer. A full **VoiceMeeter replacement** (not a companion app) that also **speaks VBAN** so it interoperates with VoiceMeeter on other machines.
 **Stack:** Rust everywhere. `egui` on Windows/Linux, **Makepad** on Android, plus a minimal Java shim on Android only where Android requires a Java class.
 **Targets (priority):** Windows 10/11, Linux (PipeWire), Android 10+ (API 29+).
 

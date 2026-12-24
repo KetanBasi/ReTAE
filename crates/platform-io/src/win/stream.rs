@@ -14,8 +14,8 @@
 //! Start-up order of preference, best latency first:
 //!
 //! 1. **Exclusive** (only when asked): the device's own format at its smallest period.
-//! 2. **Shared, `IAudioClient3`** (when `low_latency`): the engine's own format at the smallest
-//!    period the driver allows, typically 128 to 480 frames instead of the default 480.
+//! 2. **Shared, `IAudioClient3`**: the engine's own format at about 5 ms (`shared_period`), or
+//!    at the driver's smallest period with `low_latency`.
 //! 3. **Shared, classic**: 48 kHz `f32`, the system converts rate, sample type and channels.
 //!
 //! Loopback (device and per-process) always uses 3: the `IAudioClient3` call cannot loopback.
@@ -25,6 +25,7 @@ use super::sys::promote_current_thread_mmcss;
 use crate::backend::{BackendError, DeviceKind};
 use crate::pcm::{SampleFormat, read_samples, write_samples};
 use crate::ring_io::{CaptureState, PlaybackState, Slot};
+use crate::win_rules::shared_period;
 use audio_types::{ENGINE_SAMPLE_RATE, MAX_CHANNELS};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -268,11 +269,13 @@ fn prepare(req: &Request) -> Result<Prepared, BackendError> {
         let client = source.client().map_err(fail)?;
         return open_exclusive(client, stream_dir, req.channels, &what);
     }
-    if req.low_latency && !loopback {
+    if !loopback {
         // ? Any failure here just means "not this way": drivers differ a lot in what they allow,
-        // ? and the classic path below always works.
+        // ? and the classic path below is the fallback.
+        // ? Tried even without `low_latency`, at about 5 ms (`shared_period`): the classic path
+        // ? runs at the 10 ms default, where Virtual Audio Cable recorded pure silence.
         if let Ok(client) = source.client() {
-            if let Ok(p) = open_low_latency(client, stream_dir, req.channels) {
+            if let Ok(p) = open_low_latency(client, stream_dir, req.channels, req.low_latency) {
                 return Ok(p);
             }
         }
@@ -371,6 +374,7 @@ fn open_low_latency(
     mut client: AudioClient,
     _dir: Direction,
     channels: usize,
+    smallest: bool,
 ) -> Result<Prepared, WasapiError> {
     let mix = client.get_mixformat()?;
     // ? `InitializeSharedAudioStream` takes the engine's own format and cannot convert, so it is
@@ -382,11 +386,16 @@ fn open_low_latency(
         return Err(WasapiError::UnsupportedFormat);
     }
     let p = client.get_shared_mode_engine_period(&mix)?;
-    client.initialize_shared_audio_stream(&mix, TimingMode::Events, p.min)?;
+    let period = if smallest {
+        p.min
+    } else {
+        shared_period(p.min, p.fundamental, p.max)
+    };
+    client.initialize_shared_audio_stream(&mix, TimingMode::Events, period)?;
     let note = format!(
-        "shared, IAudioClient3 period {} frames ({:.1} ms; default {}, step {}, max {})",
+        "shared, IAudioClient3 period {period} frames ({:.1} ms; min {}, default {}, step {}, max {})",
+        f64::from(period) * 1000.0 / engine_rate() as f64,
         p.min,
-        p.min as f64 * 1000.0 / engine_rate() as f64,
         p.default,
         p.fundamental,
         p.max

@@ -87,7 +87,9 @@ impl Default for DaemonConfig {
             name: "ReTAE".to_owned(),
             rx_port: audio_types::VBAN_DEFAULT_PORT,
             discovery: false,
-            device_target_ms: 8.0,
+            // ? Windows hands over 10 ms at a time (measured up to 18 ms apart): an 8 ms queue
+            // ? ran dry about 54 times a second on a real laptop, 30 ms not at all.
+            device_target_ms: if cfg!(windows) { 30.0 } else { 8.0 },
             config_dir: paths::config_dir(),
             recordings_dir: paths::recordings_dir(),
             record_format: RecordFormat::default(),

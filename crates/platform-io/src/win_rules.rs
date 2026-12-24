@@ -241,9 +241,32 @@ pub fn plan_virtuals(endpoints: &[Endpoint]) -> (Vec<VirtualIn>, Vec<VirtualMic>
 }
 // !SECTION: Virtual cables
 
+/// The shared-mode period to ask for, in frames, when the smallest was not requested: about
+/// 5 ms, moved into what the driver allows (`min..=max`, in steps of `step`).
+// ? Neither end of the range is safe. On a real laptop Virtual Audio Cable offered 48 to 480
+// ? frames: at 48 and 96 it delivered the wrong rate with a thousand breaks in 3 s, at 128 and
+// ? 144 it still broke up, at 480 (Windows' default) it recorded pure silence, and from 192 to
+// ? 432 it was clean. Real sound cards often allow only one period (480), which stays.
+pub fn shared_period(min: u32, step: u32, max: u32) -> u32 {
+    const WANTED: u32 = 240;
+    let step = step.max(1);
+    (WANTED.div_ceil(step) * step).clamp(min, max.max(min))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shared_period_is_about_five_ms_where_the_driver_allows_it() {
+        // Virtual Audio Cable, then a Realtek microphone, then an Intel driver.
+        assert_eq!(shared_period(48, 1, 480), 240);
+        assert_eq!(shared_period(480, 480, 480), 480);
+        assert_eq!(shared_period(128, 32, 480), 256);
+        // Never outside the driver's range, and a zero step does not divide by zero.
+        assert_eq!(shared_period(96, 16, 128), 128);
+        assert_eq!(shared_period(48, 0, 480), 240);
+    }
 
     fn ep(id: &str, name: &str, kind: DeviceKind) -> Endpoint {
         Endpoint {
