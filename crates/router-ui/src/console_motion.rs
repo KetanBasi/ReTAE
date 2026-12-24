@@ -31,10 +31,9 @@ pub struct ConsoleMotion {
     /// The one drawer's width, and whose it is while it is open or closing.
     drawer: Spring,
     shown: Option<Target>,
-    /// A column being deleted: it slides shut, then the real delete happens.
+    /// A column that was deleted a moment ago and is still drawn, sliding shut.
     pub removing: Option<Target>,
     removal: Spring,
-    removal_started: bool,
 }
 
 impl ConsoleMotion {
@@ -44,8 +43,9 @@ impl ConsoleMotion {
             Target::Strip(i) => self.strip_w[usize::from(i)].pos,
             Target::Bus(i) => self.bus_w[usize::from(i)].pos,
         }
-        .clamp(PILLAR_W, STRIP_W);
         // ? A spring can overshoot a little; the clamp keeps a column from growing past its size.
+        // ? It may be narrower than a pillar: a column that was just added grows from nothing.
+        .clamp(0.0, STRIP_W);
         let shown = if self.removing == Some(t) {
             w.min(self.removal.pos.max(0.0))
         } else {
@@ -56,6 +56,14 @@ impl ConsoleMotion {
             shown,
             laid: if pillar { PILLAR_W } else { STRIP_W },
             pillar,
+        }
+    }
+
+    /// A column that was just added starts with no width and grows to its size.
+    pub fn enter(&mut self, t: Target) {
+        match t {
+            Target::Strip(i) => self.strip_w[usize::from(i)] = Spring::at(0.0),
+            Target::Bus(i) => self.bus_w[usize::from(i)] = Spring::at(0.0),
         }
     }
 
@@ -71,22 +79,28 @@ impl ConsoleMotion {
     }
 }
 
-/// Start deleting a column: it slides shut first, unless motion is off.
+/// Delete a column. The delete goes out at once; the column stays on screen as a ghost that
+/// slides shut (unless motion is off).
+///
+/// ? The delete used to wait for the slide. When the slide ended the column was drawn at full
+/// ? width for one frame, until the daemon's answer hid it. Now it is hidden already and only
+/// ? `ConsoleMotion::ghost` keeps drawing it until it has shrunk to nothing.
 pub fn begin_delete(cx: &mut Ctx<'_>, t: Target) {
-    if cx.narrow || !cx.gfx.card_spring_physics {
-        finish_delete(cx, t);
-        return;
-    }
-    cx.view.motion.removing = Some(t);
-    cx.view.motion.removal_started = false;
-    // The inspector (with the Delete button in it) closes while the column slides.
-    cx.view.drawer = None;
-}
-
-fn finish_delete(cx: &mut Ctx<'_>, t: Target) {
+    let springy = !cx.narrow && cx.gfx.card_spring_physics;
+    let from = cx.view.motion.shape(t, false).shown;
+    // ? `delete_*` does nothing for a column that may not be deleted: no ghost then.
+    let gone = match t {
+        Target::Strip(i) => cx.snap.strip_deletable(usize::from(i)),
+        Target::Bus(i) => cx.snap.bus_deletable(usize::from(i)),
+    };
     match t {
         Target::Strip(i) => cx.delete_strip(usize::from(i)),
         Target::Bus(i) => cx.delete_bus(usize::from(i)),
+    }
+    if springy && gone {
+        let m = &mut cx.view.motion;
+        m.removing = Some(t);
+        m.removal = Spring::at(from);
     }
 }
 
@@ -112,8 +126,14 @@ pub fn step(ui: &Ui, cx: &mut Ctx<'_>) {
             }
         })
         .collect();
-    let strips = cx.visible_strips();
-    let buses = cx.visible_buses();
+    let mut strips = cx.visible_strips();
+    let mut buses = cx.visible_buses();
+    // ? The ghost of a deleted column is still on screen, so its width keeps being followed.
+    match cx.view.motion.removing {
+        Some(Target::Strip(i)) => strips.push(usize::from(i)),
+        Some(Target::Bus(i)) => buses.push(usize::from(i)),
+        None => {}
+    }
     let drawer = cx.view.drawer;
     let drawer_goal = if drawer.is_some() && !cx.narrow {
         DRAWER_W
@@ -121,23 +141,37 @@ pub fn step(ui: &Ui, cx: &mut Ctx<'_>) {
         0.0
     };
 
+    let pending = cx.view.scroll_to;
     let m = &mut cx.view.motion;
     let jump = !m.ready || !springy;
     m.ready = true;
     let mut moving = false;
     // ? A column that is not on screen jumps, so one that is shown later does not slide in from
     // ? wherever it was when it was last seen.
+    // ? ...unless it was just added and is about to appear: it waits at nothing for that.
     for (i, (spring, &goal)) in m.strip_w.iter_mut().zip(&strip_goal).enumerate() {
-        if jump || !strips.contains(&i) {
+        if jump {
             spring.snap(goal);
+        } else if !strips.contains(&i) {
+            spring.snap(if pending == Some(Target::Strip(i as u8)) {
+                0.0
+            } else {
+                goal
+            });
         } else {
             spring.step(goal, dt);
             moving |= !spring.settled(goal);
         }
     }
     for (i, (spring, &goal)) in m.bus_w.iter_mut().zip(&bus_goal).enumerate() {
-        if jump || !buses.contains(&i) {
+        if jump {
             spring.snap(goal);
+        } else if !buses.contains(&i) {
+            spring.snap(if pending == Some(Target::Bus(i as u8)) {
+                0.0
+            } else {
+                goal
+            });
         } else {
             spring.step(goal, dt);
             moving |= !spring.settled(goal);
@@ -158,27 +192,13 @@ pub fn step(ui: &Ui, cx: &mut Ctx<'_>) {
         m.drawer.snap(0.0);
     }
 
-    let mut finished = None;
-    if let Some(t) = m.removing {
-        let own = match t {
-            Target::Strip(i) => m.strip_w[usize::from(i)].pos,
-            Target::Bus(i) => m.bus_w[usize::from(i)].pos,
-        }
-        .clamp(PILLAR_W, STRIP_W);
-        if !m.removal_started {
-            m.removal = Spring::at(own);
-            m.removal_started = true;
-        }
+    // ? The ghost is dropped when it has shrunk to nothing (the delete itself went out long ago).
+    if m.removing.is_some() {
         m.removal.step(0.0, dt);
         moving = true;
         if m.removal.pos <= 1.0 {
-            finished = Some(t);
+            m.removing = None;
         }
-    }
-    if let Some(t) = finished {
-        cx.view.motion.removing = None;
-        cx.view.motion.removal_started = false;
-        finish_delete(cx, t);
     }
     if moving {
         ui.ctx().request_repaint();

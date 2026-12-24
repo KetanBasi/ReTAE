@@ -129,7 +129,11 @@ pub fn apply(ctx: &egui::Context) {
     ctx.set_theme(Theme::Dark);
     ctx.style_mut_of(Theme::Dark, |s| {
         s.spacing.item_spacing = Vec2::new(6.0, 4.0);
-        s.spacing.scroll = egui::style::ScrollStyle::solid();
+        // ? Floating bars lie over the content and take no room (`floating_allocated_width` 0). A
+        // ? solid bar, which appears only when the content overflows, narrowed or shortened every
+        // ? view by its width at that moment, and everything right-aligned, centred or sized by
+        // ? a share of the width moved by fractions of a pixel. Now nothing is resized.
+        s.spacing.scroll = egui::style::ScrollStyle::floating();
         // egui's 9 pt "small" is hard to read, and captions and counters use it.
         if let Some(font) = s.text_styles.get_mut(&egui::TextStyle::Small) {
             font.size = SMALL_TEXT;

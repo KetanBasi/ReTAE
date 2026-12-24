@@ -23,8 +23,6 @@ pub fn matrix(ui: &mut Ui, cx: &mut Ctx<'_>) {
     let buses = cx.visible_buses();
     egui::ScrollArea::both()
         .auto_shrink([false, false])
-        // ? Bars always take their room, so content does not shift when one would appear.
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .show_snapped(ui, |ui| {
             ui.add_space(4.0);
             egui::Grid::new("routing-matrix")

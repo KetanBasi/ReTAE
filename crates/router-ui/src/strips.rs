@@ -142,18 +142,30 @@ fn reveal_added(ui: &Ui, cx: &mut Ctx<'_>, t: Target, column: Rect, plus: Option
     if cx.view.scroll_to != Some(t) {
         return;
     }
-    cx.view.scroll_to = None;
+    // ? Kept until the column has grown to its size: it starts with no width, and the room it
+    // ? will take only exists once it is there, so the view follows it while it opens.
+    let grow = (STRIP_W - column.width()).max(0.0);
+    if grow < 0.5 {
+        cx.view.scroll_to = None;
+    }
     let view = ui.clip_rect();
     // ? The y range is the view's own, so a two-axis scroll area never scrolls up or down.
     let band = |r: Rect| Rect::from_x_y_ranges(r.x_range(), view.y_range());
-    let wanted = plus.map_or(column, |p| column.union(p));
+    let mut wanted = plus.map_or(column, |p| column.union(p));
+    // ? "+" is pushed along by what the column has still to grow.
+    wanted.max.x += grow;
     if view.contains_rect(band(wanted)) {
         return;
     }
-    match plus {
-        Some(p) => ui.scroll_to_rect(band(p).expand2(vec2(4.0, 0.0)), Some(Align::RIGHT)),
-        None => ui.scroll_to_rect(band(column).expand2(vec2(4.0, 0.0)), Some(Align::RIGHT)),
+    // * The right edge of what is wanted goes to the right edge of the view: "+" when it follows
+    // * the column, else the column at its full width.
+    let mut end = plus.unwrap_or(column);
+    if plus.is_some() {
+        end = end.translate(vec2(grow, 0.0));
+    } else {
+        end.max.x += grow;
     }
+    ui.scroll_to_rect(band(end).expand2(vec2(4.0, 0.0)), Some(Align::RIGHT));
 }
 
 /// The inspector after its column, while it is open, opening or closing.
@@ -189,7 +201,13 @@ fn reveal_drawer(ui: &Ui, cx: &mut Ctx<'_>, t: Target, wanted: Rect) {
 }
 
 fn strips_part(ui: &mut Ui, cx: &mut Ctx<'_>, height: f32) {
-    let visible = cx.visible_strips();
+    let mut visible = cx.visible_strips();
+    // ? A column that was just deleted is already hidden but still slides shut.
+    if let Some(Target::Strip(i)) = cx.view.motion.removing {
+        visible.push(usize::from(i));
+        visible.sort_unstable();
+        visible.dedup();
+    }
     let mut last_column = None;
     let mut added = None;
     for i in visible {
@@ -225,7 +243,12 @@ fn strips_part(ui: &mut Ui, cx: &mut Ctx<'_>, height: f32) {
 }
 
 fn buses_part(ui: &mut Ui, cx: &mut Ctx<'_>, height: f32) {
-    let visible = cx.visible_buses();
+    let mut visible = cx.visible_buses();
+    if let Some(Target::Bus(i)) = cx.view.motion.removing {
+        visible.push(usize::from(i));
+        visible.sort_unstable();
+        visible.dedup();
+    }
     let mut last_column = None;
     let mut added = None;
     for i in visible {

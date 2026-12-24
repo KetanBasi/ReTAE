@@ -522,9 +522,6 @@ pub fn network(ui: &mut Ui, cx: &mut Ctx<'_>) {
     egui::ScrollArea::both()
         .id_salt("network")
         .auto_shrink([false, false])
-        // ? Bars always take their room: a bar that appeared only when the content overflowed
-        // ? narrowed everything by its width and moved every right-aligned or centred widget.
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .show_snapped(ui, |ui| {
             // ? Measured before anything is drawn: inside a sideways scroll area the width a row
             // ? takes would otherwise widen what the next table thinks it has.

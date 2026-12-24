@@ -76,7 +76,10 @@ pub struct Spring {
 
 /// Stiffness and damping ratio. 0.75 overshoots by about 3 %: enough to feel like a spring, not
 /// enough to bounce.
-const STIFFNESS: f32 = 220.0;
+// ? 600 settles in about 0.2 s (220 took 0.35 s, which looked like showing the animation off
+// ? instead of just helping the eye follow a change). The damping ratio, and so the small
+// ? overshoot, is the same.
+const STIFFNESS: f32 = 600.0;
 const DAMPING_RATIO: f32 = 0.75;
 /// Settled when this close and this slow, in points and points per second.
 const REST_DISTANCE: f32 = 0.4;

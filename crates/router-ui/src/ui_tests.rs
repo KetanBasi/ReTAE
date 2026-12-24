@@ -1042,10 +1042,65 @@ fn deleting_a_column_slides_it_shut_and_then_deletes_it() {
         h.get_by_label(open).click();
         h.run_steps(60);
         h.get_by_label(delete).click();
-        assert!(resets(&fake).is_empty(), "{kind}: deleted before it slid");
         let w = widths_over(&mut h, column, 80);
         assert_slides(&w, STRIP_W, 0.0, 4, kind);
-        assert_eq!(resets(&fake).len(), 1, "{kind}: one reset when it is gone");
+        // ? The column only ever gets narrower. It used to show at full width for one frame when
+        // ? the slide ended, until the hide came back from the daemon.
+        for pair in w.windows(2) {
+            assert!(pair[1] <= pair[0] + 0.5, "{kind}: grew again: {w:?}");
+        }
+        assert_eq!(resets(&fake).len(), 1, "{kind}: one reset, sent at once");
+    }
+}
+
+#[test]
+fn a_column_that_is_shown_again_slides_open() {
+    for (kind, delete, add, column) in [
+        (
+            "strip",
+            "Delete strip 3",
+            "Show another strip",
+            "Strip 3 column",
+        ),
+        ("bus", "Delete bus 3", "Show another bus", "Bus 3 column"),
+    ] {
+        let (_fake, mut h) = expert();
+        h.get_by_label(&format!("Open inspector {kind} 3")).click();
+        h.run_steps(60);
+        h.get_by_label(delete).click();
+        h.run_steps(80);
+        assert!(h.query_by_label(column).is_none(), "{kind}: still there");
+        h.get_by_label(add).click();
+        let w = widths_over(&mut h, column, 80);
+        assert_slides(&w, 0.0, STRIP_W, 3, kind);
+        for pair in w.windows(2) {
+            assert!(pair[1] >= pair[0] - 0.5, "{kind}: shrank again: {w:?}");
+        }
+    }
+}
+
+#[test]
+fn a_scroll_bar_appearing_moves_nothing() {
+    // ? Bars float over the content. A bar that took room moved everything right-aligned or
+    // ? sized by a share of the width, by fractions of a pixel, when it appeared.
+    for ppp in [1.0_f32, 1.25, 1.5] {
+        let tall = device_vertices(&network_at(1400.0, ppp));
+        let short = device_vertices(&network_at(380.0, ppp));
+        let mut moved = 0;
+        let mut total = 0;
+        for (a, b) in tall.iter().zip(&short) {
+            if a.len() != b.len() {
+                continue;
+            }
+            for (p, q) in a.iter().zip(b) {
+                total += 1;
+                if (q.x - p.x).abs() > 1e-3 {
+                    moved += 1;
+                }
+            }
+        }
+        assert!(total > 1000, "ppp {ppp}: compared only {total} vertices");
+        assert_eq!(moved, 0, "ppp {ppp}: {moved} of {total} vertices moved");
     }
 }
 
@@ -3708,6 +3763,21 @@ fn device_vertices(h: &H) -> Vec<Vec<Pos2>> {
             _ => None,
         })
         .collect()
+}
+
+/// The Network view, with a daemon that has streams, at a window height and display scale, drawn
+/// until it settles.
+fn network_at(height: f32, ppp: f32) -> H {
+    let (fake, mut h) = network(1100.0, height);
+    fake.edit(|s| {
+        s.incoming[0].stream = Some(desk_row(0));
+        s.strips[0].network_in = Some(0);
+        s.outgoing[0].stream = Some(mix_row(0));
+    });
+    h.ctx.set_pixels_per_point(ppp);
+    advance(&mut h, 1.0);
+    h.run_steps(30);
+    h
 }
 
 /// Scrolls the console sideways with the wheel and says how many vertices moved by something

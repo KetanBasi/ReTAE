@@ -64,8 +64,6 @@ pub fn drawer_shown(
     egui::ScrollArea::vertical()
         .id_salt(("inspector", kind, n))
         .auto_shrink([false, false])
-        // ? The bar always takes its room, so content does not shift when it would appear.
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .show_snapped(&mut child, |ui| match t {
             Target::Strip(i) => strip_inspector(ui, cx, i),
             Target::Bus(i) => bus_inspector(ui, cx, i),

@@ -326,6 +326,7 @@ impl Ctx<'_> {
                 .edit_layout(self.snap, |l| l.strips[i].hidden = false);
         }
         self.view.scroll_to = Some(Target::Strip(i as u8));
+        self.view.motion.enter(Target::Strip(i as u8));
     }
 
     pub fn add_bus(&mut self) {
@@ -342,6 +343,7 @@ impl Ctx<'_> {
                 .edit_layout(self.snap, |l| l.buses[i].hidden = false);
         }
         self.view.scroll_to = Some(Target::Bus(i as u8));
+        self.view.motion.enter(Target::Bus(i as u8));
     }
 
     /// Reset strip `i` to a fresh one and hide it. Does nothing unless it may be deleted.
