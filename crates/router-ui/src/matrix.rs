@@ -103,6 +103,108 @@ pub fn matrix(ui: &mut Ui, cx: &mut Ctx<'_>) {
         });
 }
 
+// SECTION: Overview
+/// The least height the overview is drawn in (a header and a few rows).
+pub const OVERVIEW_MIN_H: f32 = 70.0;
+const OVERVIEW_NAME_W: f32 = 96.0;
+const OVERVIEW_CELL_W: f32 = 26.0;
+const OVERVIEW_HEADER_H: f32 = 16.0;
+
+/// A small routing matrix for the spare room under the Strips view: one row per strip, one column
+/// per bus, a lit square where a send is on. Click a square to switch the send; the levels are
+/// in the Matrix view. Takes up to `height`; draws nothing when even the smallest rows would not
+/// fit, so it never makes the view scroll.
+pub fn overview(ui: &mut Ui, cx: &mut Ctx<'_>, height: f32) {
+    let strips = cx.visible_strips();
+    let buses = cx.visible_buses();
+    if strips.is_empty() || buses.is_empty() {
+        return;
+    }
+    let row_h = ((height - OVERVIEW_HEADER_H) / strips.len() as f32).min(18.0);
+    if row_h < 9.0 {
+        return;
+    }
+    let width = OVERVIEW_NAME_W + buses.len() as f32 * OVERVIEW_CELL_W;
+    let (area, _) = ui.allocate_exact_size(
+        vec2(width, OVERVIEW_HEADER_H + strips.len() as f32 * row_h),
+        Sense::hover(),
+    );
+    let p = ui.painter_at(area);
+    for (c, &b) in buses.iter().enumerate() {
+        p.text(
+            egui::pos2(
+                area.left() + OVERVIEW_NAME_W + (c as f32 + 0.5) * OVERVIEW_CELL_W,
+                area.top() + OVERVIEW_HEADER_H / 2.0,
+            ),
+            egui::Align2::CENTER_CENTER,
+            bus_name(cx.snap, b),
+            egui::FontId::proportional(11.0),
+            theme::ACCENT,
+        );
+    }
+    for (r, &i) in strips.iter().enumerate() {
+        let top = area.top() + OVERVIEW_HEADER_H + r as f32 * row_h;
+        p.text(
+            egui::pos2(area.left() + 2.0, top + row_h / 2.0),
+            egui::Align2::LEFT_CENTER,
+            truncate(cx.snap.strips[i].config.label.as_str(), 12),
+            egui::FontId::proportional(11.0),
+            theme::TEXT_WEAK,
+        );
+        for (c, &b) in buses.iter().enumerate() {
+            let send = cx.snap.strips[i].config.sends[b];
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(
+                    area.left() + OVERVIEW_NAME_W + c as f32 * OVERVIEW_CELL_W,
+                    top,
+                ),
+                vec2(OVERVIEW_CELL_W, row_h),
+            )
+            .shrink(1.5);
+            let name = format!("Overview strip {} to bus {}", i + 1, b + 1);
+            let resp = ui.interact(rect, egui::Id::new(("overview", i, b)), Sense::click());
+            widgets::name(&resp, WidgetType::Button, name);
+            p.rect(
+                rect,
+                CornerRadius::same(3),
+                if send.enabled {
+                    theme::ROUTE_ON
+                } else {
+                    theme::INSET
+                },
+                Stroke::new(
+                    1.0_f32,
+                    if resp.hovered() {
+                        Color32::WHITE
+                    } else {
+                        theme::GRID
+                    },
+                ),
+                StrokeKind::Inside,
+            );
+            if resp
+                .on_hover_text(format!(
+                    "{} to {}: {}. Click to switch it; the level is in the Matrix view.",
+                    cx.snap.strips[i].config.label.as_str(),
+                    bus_name(cx.snap, b),
+                    if send.enabled { "on" } else { "off" }
+                ))
+                .clicked()
+            {
+                cx.out.send(Command::Route {
+                    strip: i as u8,
+                    bus: b as u8,
+                    send: RouteSend {
+                        enabled: !send.enabled,
+                        ..send
+                    },
+                });
+            }
+        }
+    }
+}
+// !SECTION: Overview
+
 fn cell(ui: &mut Ui, cx: &mut Ctx<'_>, i: usize, b: usize) {
     let send = cx.snap.strips[i].config.sends[b];
     let name = format!("Route strip {} to bus {}", i + 1, b + 1);

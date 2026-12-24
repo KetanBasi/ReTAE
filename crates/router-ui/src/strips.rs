@@ -106,23 +106,31 @@ pub fn console(ui: &mut Ui, cx: &mut Ctx<'_>) {
         return;
     }
     let height = (avail - bar).clamp(MIN_COLUMN_H, MAX_COLUMN_H);
-    // * Columns stop growing at `MAX_COLUMN_H`; the spare height is split above and below them,
-    // * so the console sits in the middle of the window and not stuck to the toolbar with a
-    // * blank band under it.
-    let spare = ((avail - bar - height) / 2.0).max(0.0).floor();
+    // * Columns stop growing at `MAX_COLUMN_H`. A window taller than that holds a small routing
+    // * overview in the spare height, so there is no blank band under the console.
+    let spare = (avail - bar - height).max(0.0).floor();
     egui::ScrollArea::both()
         .id_salt("console")
         .auto_shrink([false, false])
         .show_snapped(ui, |ui| {
-            ui.add_space(spare);
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 strips_part(ui, cx, height);
                 ui.add_space(4.0);
-                ui.separator();
+                // ? Not `ui.separator()`: in a row it stretches over the whole window height, which
+                // ? would push the overview below it to the bottom edge.
+                let (line, _) = ui.allocate_exact_size(vec2(1.0, height), Sense::hover());
+                ui.painter().line_segment(
+                    [line.center_top(), line.center_bottom()],
+                    ui.visuals().widgets.noninteractive.bg_stroke,
+                );
                 ui.add_space(4.0);
                 buses_part(ui, cx, height);
             });
+            if spare >= crate::matrix::OVERVIEW_MIN_H + 8.0 {
+                ui.add_space(8.0);
+                crate::matrix::overview(ui, cx, spare - 8.0);
+            }
         });
 }
 

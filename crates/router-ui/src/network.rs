@@ -1173,7 +1173,7 @@ fn address_cell(ui: &mut Ui, cx: &mut Ctx<'_>, n: usize, config: &mut LanTxConfi
                 .say(format!("\"{}\" is not an IPv4 address", text.trim())),
         }
     }
-    let menu = ui.menu_button(RichText::new("⏷").size(11.0), |ui| {
+    let menu = ui.menu_button(RichText::new(theme::icon::CARET_DOWN).size(11.0), |ui| {
         let targets = lan_targets(cx);
         if targets.is_empty() {
             ui.label(RichText::new("No machines found yet").weak());

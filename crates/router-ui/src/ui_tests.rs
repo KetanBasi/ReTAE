@@ -934,6 +934,30 @@ fn folded_columns_keep_the_same_places_with_or_without_a_network_tag() {
 }
 
 #[test]
+fn a_tall_console_window_shows_a_routing_overview_that_switches_sends() {
+    let fake = FakeDaemon::new();
+    fake.edit(|s| s.ui.mode = UiMode::Expert);
+    let mut h = harness_sized(&fake, 1200.0, 1000.0);
+    h.run_steps(3);
+    let cell = h.get_by_label("Overview strip 1 to bus 1");
+    // Under the columns, not on top of them.
+    assert!(cell.rect().top() > h.get_by_label("Fader strip 1").rect().bottom());
+    fake.clear_commands();
+    cell.click();
+    h.run_steps(2);
+    assert_eq!(
+        routes(&fake).len(),
+        1,
+        "one click, one Route command: {:?}",
+        fake.commands()
+    );
+    // A short window has no room for it, and so no overview.
+    let mut h = harness_sized(&fake, 1200.0, 640.0);
+    h.run_steps(3);
+    assert!(h.query_by_label("Overview strip 1 to bus 1").is_none());
+}
+
+#[test]
 fn the_matrix_has_a_device_box_for_every_input_and_output() {
     let fake = FakeDaemon::new();
     fake.edit(|s| {
@@ -3213,7 +3237,8 @@ fn quick_connect_makes_outgoing_rows_with_names_of_their_own() {
     advance(&mut h, 1.0);
     for k in 0..2 {
         pause(&mut h);
-        h.get_by_label("Peers ⏷").click();
+        h.get_by_label(&format!("Peers {}", crate::theme::icon::CARET_DOWN))
+            .click();
         h.run_steps(3);
         h.get_by_label("DESKTOP  (192.168.1.20)").click();
         h.run_steps(3);

@@ -235,73 +235,75 @@ fn graphics_menu(ui: &mut Ui, cx: &mut Ctx<'_>) {
     // ? Stays open until a click outside: the default closes on the first click inside, which
     // ? would make the double-click and typing of the two number sliders impossible.
     let stay = MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside);
-    MenuButton::new("Graphics ⏷").config(stay).ui(ui, |ui| {
-        let cur = cx.gfx;
-        for (name, preset) in [
-            ("Rich", GraphicsSettings::RICH),
-            ("Eco", GraphicsSettings::ECO),
-        ] {
-            if ui
-                .selectable_label(cur.profile == preset.profile, name)
-                .clicked()
-            {
-                cx.out.edit_layout(cx.snap, |l| l.graphics = Some(preset));
-            }
-        }
-        let custom = cur.profile == GraphicsProfile::Custom;
-        if ui.selectable_label(custom, "Custom").clicked() && !custom {
-            cx.out.edit_layout(cx.snap, |l| {
-                l.graphics = Some(GraphicsSettings {
-                    profile: GraphicsProfile::Custom,
-                    ..cur
-                });
-            });
-        }
-        if custom {
-            let mut g = cur;
-            let mut changed = false;
-            for (caption, value, default) in [
-                (
-                    "Active fps",
-                    &mut g.active_fps,
-                    GraphicsSettings::RICH.active_fps,
-                ),
-                (
-                    "Quiet fps",
-                    &mut g.silent_fps,
-                    GraphicsSettings::RICH.silent_fps,
-                ),
+    MenuButton::new(format!("Graphics {}", crate::theme::icon::CARET_DOWN))
+        .config(stay)
+        .ui(ui, |ui| {
+            let cur = cx.gfx;
+            for (name, preset) in [
+                ("Rich", GraphicsSettings::RICH),
+                ("Eco", GraphicsSettings::ECO),
             ] {
-                let spec = Spec::new(1.0, 240.0, f32::from(default), "", 0);
-                let mut fps = f32::from(*value);
-                if param(ui, caption, caption, &mut fps, &spec, 200.0) {
-                    *value = fps as u8;
-                    changed = true;
+                if ui
+                    .selectable_label(cur.profile == preset.profile, name)
+                    .clicked()
+                {
+                    cx.out.edit_layout(cx.snap, |l| l.graphics = Some(preset));
                 }
             }
-            changed |= ui
-                .checkbox(&mut g.meter_peak_hold, "Meter peak hold")
-                .changed();
-            changed |= ui
-                .checkbox(&mut g.smooth_transitions, "Smooth transitions")
-                .changed();
-            // ? The two below only matter for the Patchbay view (S9); stored so a profile keeps them.
-            changed |= ui
-                .checkbox(&mut g.card_spring_physics, "Card spring physics")
-                .changed();
-            changed |= ui
-                .checkbox(&mut g.wire_particles, "Wire particles")
-                .changed();
-            if changed {
-                cx.out
-                    .edit_layout(cx.snap, |l| l.graphics = Some(g.sanitized()));
+            let custom = cur.profile == GraphicsProfile::Custom;
+            if ui.selectable_label(custom, "Custom").clicked() && !custom {
+                cx.out.edit_layout(cx.snap, |l| {
+                    l.graphics = Some(GraphicsSettings {
+                        profile: GraphicsProfile::Custom,
+                        ..cur
+                    });
+                });
             }
-        }
-    });
+            if custom {
+                let mut g = cur;
+                let mut changed = false;
+                for (caption, value, default) in [
+                    (
+                        "Active fps",
+                        &mut g.active_fps,
+                        GraphicsSettings::RICH.active_fps,
+                    ),
+                    (
+                        "Quiet fps",
+                        &mut g.silent_fps,
+                        GraphicsSettings::RICH.silent_fps,
+                    ),
+                ] {
+                    let spec = Spec::new(1.0, 240.0, f32::from(default), "", 0);
+                    let mut fps = f32::from(*value);
+                    if param(ui, caption, caption, &mut fps, &spec, 200.0) {
+                        *value = fps as u8;
+                        changed = true;
+                    }
+                }
+                changed |= ui
+                    .checkbox(&mut g.meter_peak_hold, "Meter peak hold")
+                    .changed();
+                changed |= ui
+                    .checkbox(&mut g.smooth_transitions, "Smooth transitions")
+                    .changed();
+                // ? The two below only matter for the Patchbay view (S9); stored so a profile keeps them.
+                changed |= ui
+                    .checkbox(&mut g.card_spring_physics, "Card spring physics")
+                    .changed();
+                changed |= ui
+                    .checkbox(&mut g.wire_particles, "Wire particles")
+                    .changed();
+                if changed {
+                    cx.out
+                        .edit_layout(cx.snap, |l| l.graphics = Some(g.sanitized()));
+                }
+            }
+        });
 }
 
 fn peers_menu(ui: &mut Ui, cx: &mut Ctx<'_>) {
-    ui.menu_button("Peers ⏷", |ui| {
+    ui.menu_button(format!("Peers {}", crate::theme::icon::CARET_DOWN), |ui| {
         let mut beacon = cx.snap.beacon;
         if ui.checkbox(&mut beacon, "Search for devices").changed() {
             cx.out.send(Command::Beacon { on: beacon });
@@ -376,8 +378,8 @@ fn unused_stream_name(snap: &StateSnapshot, peer: [u8; 4], port: u16) -> FixedSt
 
 fn profile_menu(ui: &mut Ui, cx: &mut Ctx<'_>) {
     let title = match &cx.snap.profile {
-        Some(p) => format!("Profile: {p} ⏷"),
-        None => "Profile ⏷".to_owned(),
+        Some(p) => format!("Profile: {p} {}", crate::theme::icon::CARET_DOWN),
+        None => format!("Profile {}", crate::theme::icon::CARET_DOWN),
     };
     ui.menu_button(title, |ui| {
         for p in &cx.snap.profiles {
