@@ -911,6 +911,8 @@ pub fn eq_view(ui: &mut Ui, cx: &mut Ctx<'_>, t: Target) {
     let page = egui::ScrollArea::vertical()
         .id_salt("eq-page")
         .auto_shrink([false, false])
+        // ? The bar always takes its room, so content does not shift when it would appear.
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .show_snapped(ui, |ui| {
             let width = ui.available_width();
             // Cards that do not fit side by side get a scroll bar under them.

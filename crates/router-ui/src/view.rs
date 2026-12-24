@@ -43,6 +43,8 @@ pub struct ViewState {
     pub drawer: Option<Target>,
     /// A drawer that was just opened: the console scrolls it into view once it is drawn.
     pub reveal_drawer: Option<Target>,
+    /// The slides of the Strips view: folding, the drawer, deleting.
+    pub motion: crate::console_motion::ConsoleMotion,
     /// The full EQ view is open on this strip or bus; it replaces the layout until closed.
     pub eq_open: Option<Target>,
     /// Which band is selected in it.
@@ -93,6 +95,7 @@ impl Default for ViewState {
             narrow_open_bus: [false; MAX_BUSES],
             drawer: None,
             reveal_drawer: None,
+            motion: crate::console_motion::ConsoleMotion::default(),
             eq_open: None,
             eq: EqUi::default(),
             net_all_in: false,

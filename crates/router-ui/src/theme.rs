@@ -99,12 +99,30 @@ pub fn zone_color(db: f32) -> Color32 {
 /// `apply` adds, so they go into any `Button::new` / `RichText` like text.
 pub use egui_phosphor::fill as icon;
 
+const LINE_FAMILY: &str = "phosphor-line";
+
+/// The plain outline X for close and clear buttons (the filled one sits in a square).
+pub fn close_x() -> egui::RichText {
+    egui::RichText::new(egui_phosphor::regular::X)
+        .family(egui::FontFamily::Name(LINE_FAMILY.into()))
+}
+
 /// Make the whole application dark, with the palette above.
 pub fn apply(ctx: &egui::Context) {
     // ? The built-in fonts plus Phosphor as the first fallback. The icons live in the Private Use
     // ? Area, so no letter of the other fonts is ever drawn from it.
     let mut fonts = egui::FontDefinitions::default();
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Fill);
+    // ? The Fill weight draws X inside a solid square, which reads as a different button. The
+    // ? close buttons use the outline weight instead, as its own named family.
+    fonts.font_data.insert(
+        LINE_FAMILY.into(),
+        egui_phosphor::Variant::Regular.font_data().into(),
+    );
+    fonts.families.insert(
+        egui::FontFamily::Name(LINE_FAMILY.into()),
+        vec![LINE_FAMILY.into()],
+    );
     ctx.set_fonts(fonts);
     // ? The screens paint their own dark surfaces. Following a light system theme would put dark
     // ? text on them, so the theme is fixed instead of following the system.

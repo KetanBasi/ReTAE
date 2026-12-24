@@ -74,7 +74,7 @@ egui_kittest = "0.32.3"
 # ? Phosphor icons (MIT) as a font that egui draws like text, so an icon takes the colour and size of
 # ? the text around it. The Fill weight: solid shapes read better at 12 px than outlines (a regular
 # ? cog looks like two rings). 0.10 is the release built for egui 0.32 (0.11+ need egui 0.33 and rust 1.88).
-egui-phosphor = { version = "0.10.0", default-features = false, features = ["fill"] }
+egui-phosphor = { version = "0.10.0", default-features = false, features = ["fill", "regular"] }
 # * S8 (Android). AAudio through the pure-Rust `ndk` bindings (no C++ Oboe). API 29 is the app's
 # * Android 10 floor and the level that has `InputPreset::VoicePerformance` and capture policy.
 # ? jni 0.21.1, not 0.22: 0.22 reworked the whole `JNIEnv` API; 0.21 is the one this code was

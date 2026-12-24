@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod console_motion;
 pub mod controls;
 pub mod daemon;
 pub mod eq_graph;

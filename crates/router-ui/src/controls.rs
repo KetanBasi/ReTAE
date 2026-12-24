@@ -462,7 +462,7 @@ pub fn popup(
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(title).strong());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let x = ui.add(Button::new(crate::theme::icon::X).small().frame(false));
+                        let x = ui.add(Button::new(crate::theme::close_x()).small().frame(false));
                         crate::widgets::name(&x, WidgetType::Button, "Close popup");
                         state.close |= x.clicked();
                     });

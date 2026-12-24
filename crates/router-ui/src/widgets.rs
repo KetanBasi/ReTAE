@@ -920,9 +920,18 @@ impl ShowSnapped for egui::ScrollArea {
         // ? as far from a tie (0.5) as from a whole pixel, and shapes egui rounds do not show it.
         const TIE_BIAS_PX: f32 = 0.25;
         let whole = |v: f32| ((v * ppp).round() + TIE_BIAS_PX) / ppp;
-        let snapped = vec2(whole(exact.x), whole(exact.y))
-            .max(Vec2::ZERO)
-            .min(most);
+        // ? The far end is clamped to the last grid position that fits, not to `most` itself:
+        // ? `most` is a fraction of a pixel (content and window sizes are not whole), so the view
+        // ? sat between two pixels whenever it was scrolled to the end, which is where it goes
+        // ? when a new column or an opened drawer is scrolled into view. The last fraction of a
+        // ? pixel of the content is then out of reach, which nothing can show.
+        let last = |m: f32| (((m * ppp - TIE_BIAS_PX).floor()).max(0.0) + TIE_BIAS_PX) / ppp;
+        let snapped = vec2(
+            whole(exact.x).min(last(most.x)),
+            whole(exact.y).min(last(most.y)),
+        )
+        .max(Vec2::ZERO)
+        .min(most);
         ctx.data_mut(|d| d.insert_temp(key, (exact, snapped)));
         if snapped != out.state.offset {
             out.state.offset = snapped;

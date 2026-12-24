@@ -4,6 +4,7 @@
 //! line up: header, device picker, status line, position pad (strip) or summary (bus), two rows
 //! of FX knobs, then the meter and fader with the routing and Mute/Solo column beside them.
 
+use crate::console_motion::ColumnShape;
 use crate::controls::{self, toggle_button};
 use crate::network::{bus_sends, strip_feed, worst};
 use crate::theme;
@@ -71,6 +72,7 @@ const FOOT_H: f32 = 74.0;
 /// Draw all strips, the "+" columns and the buses. The open inspector (if any) sits right
 /// after its strip or bus, so it reads as attached to it.
 pub fn console(ui: &mut Ui, cx: &mut Ctx<'_>) {
+    crate::console_motion::step(ui, cx);
     // ? Leave room for the horizontal scroll bar, or it would force a vertical one too.
     let bar = ui.spacing().scroll.allocated_width();
     let avail = ui.available_height();
@@ -154,13 +156,31 @@ fn reveal_added(ui: &Ui, cx: &mut Ctx<'_>, t: Target, column: Rect, plus: Option
     }
 }
 
+/// The inspector after its column, while it is open, opening or closing.
+fn drawer_part(ui: &mut Ui, cx: &mut Ctx<'_>, t: Target, column: Rect, height: f32) {
+    if cx.narrow {
+        return;
+    }
+    let Some(width) = cx.view.motion.drawer_width(t) else {
+        return;
+    };
+    let drawer = crate::inspector::drawer_shown(ui, cx, t, height, Some(width));
+    // ? Ask for the room of the whole drawer, not of the part that is open so far.
+    let full = Rect::from_min_size(drawer.min, vec2(crate::inspector::DRAWER_W, height));
+    reveal_drawer(ui, cx, t, column.union(full));
+}
+
 /// A drawer that was just opened scrolls into view with its column, the same way an added column
 /// does: the view moves only as far as it must, and not at all when everything is in sight.
 fn reveal_drawer(ui: &Ui, cx: &mut Ctx<'_>, t: Target, wanted: Rect) {
     if cx.view.reveal_drawer != Some(t) {
         return;
     }
-    cx.view.reveal_drawer = None;
+    // ? Kept until the drawer is all the way out: the room it will need only exists then, so the
+    // ? view follows it while it unrolls.
+    if cx.view.motion.drawer_open(t) || cx.view.drawer != Some(t) {
+        cx.view.reveal_drawer = None;
+    }
     let view = ui.clip_rect();
     let band = Rect::from_x_y_ranges(wanted.x_range(), view.y_range());
     if !view.contains_rect(band) {
@@ -173,22 +193,13 @@ fn strips_part(ui: &mut Ui, cx: &mut Ctx<'_>, height: f32) {
     let mut last_column = None;
     let mut added = None;
     for i in visible {
-        let w = if cx.strip_collapsed(i) {
-            PILLAR_W
-        } else {
-            STRIP_W
-        };
-        let at = ui.next_widget_position();
-        strip_column(ui, cx, i, height);
-        let rect = Rect::from_min_size(at, vec2(w, height));
+        let t = Target::Strip(i as u8);
+        let rect = strip_column(ui, cx, i, height);
         last_column = Some(rect);
-        if cx.view.scroll_to == Some(Target::Strip(i as u8)) {
+        if cx.view.scroll_to == Some(t) {
             added = Some((i, rect));
         }
-        if !cx.narrow && cx.view.drawer == Some(Target::Strip(i as u8)) {
-            let drawer = crate::inspector::drawer(ui, cx, Target::Strip(i as u8), height);
-            reveal_drawer(ui, cx, Target::Strip(i as u8), rect.union(drawer));
-        }
+        drawer_part(ui, cx, t, rect, height);
     }
     let mut plus = None;
     if cx.can_add_strip() {
@@ -218,22 +229,13 @@ fn buses_part(ui: &mut Ui, cx: &mut Ctx<'_>, height: f32) {
     let mut last_column = None;
     let mut added = None;
     for i in visible {
-        let w = if cx.bus_collapsed(i) {
-            PILLAR_W
-        } else {
-            STRIP_W
-        };
-        let at = ui.next_widget_position();
-        bus_column(ui, cx, i, height);
-        let rect = Rect::from_min_size(at, vec2(w, height));
+        let t = Target::Bus(i as u8);
+        let rect = bus_column(ui, cx, i, height);
         last_column = Some(rect);
-        if cx.view.scroll_to == Some(Target::Bus(i as u8)) {
+        if cx.view.scroll_to == Some(t) {
             added = Some((i, rect));
         }
-        if !cx.narrow && cx.view.drawer == Some(Target::Bus(i as u8)) {
-            let drawer = crate::inspector::drawer(ui, cx, Target::Bus(i as u8), height);
-            reveal_drawer(ui, cx, Target::Bus(i as u8), rect.union(drawer));
-        }
+        drawer_part(ui, cx, t, rect, height);
     }
     let mut plus = None;
     if cx.can_add_bus() {
@@ -259,8 +261,15 @@ fn buses_part(ui: &mut Ui, cx: &mut Ctx<'_>, height: f32) {
 
 /// Allocate a column of exactly `w` x `height`, give it an accessible name (the tests measure it),
 /// paint its background and return the child `Ui` to fill it.
-fn column(ui: &mut Ui, w: f32, height: f32, name: &str, fill: egui::Color32) -> Ui {
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::hover());
+fn column(
+    ui: &mut Ui,
+    shape: ColumnShape,
+    height: f32,
+    name: &str,
+    fill: egui::Color32,
+) -> (Ui, Rect) {
+    let w = shape.laid;
+    let (rect, resp) = ui.allocate_exact_size(vec2(shape.shown, height), Sense::hover());
     widgets::name(&resp, WidgetType::Other, name);
     ui.painter().rect(
         rect,
@@ -269,15 +278,19 @@ fn column(ui: &mut Ui, w: f32, height: f32, name: &str, fill: egui::Color32) -> 
         Stroke::new(1.0_f32, theme::GRID),
         StrokeKind::Inside,
     );
+    // ? While a column slides, its content is laid out at the full width and cut off at the
+    // ? part that is shown, so it unrolls instead of squeezing.
+    let laid = Rect::from_min_size(rect.min, vec2(w, height));
     let mut child = ui.new_child(
         UiBuilder::new()
             .id_salt(name)
-            .max_rect(rect.shrink2(vec2(if w > PILLAR_W + 1.0 { 4.0 } else { 2.0 }, 4.0)))
+            .max_rect(laid.shrink2(vec2(if w > PILLAR_W + 1.0 { 4.0 } else { 2.0 }, 4.0)))
             .layout(Layout::top_down(Align::Center)),
     );
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
     child.spacing_mut().item_spacing = vec2(2.0, 3.0);
     child.spacing_mut().button_padding = vec2(3.0, 1.0);
-    child
+    (child, rect)
 }
 
 /// A child `Ui` that fills exactly `rect`.
@@ -1173,12 +1186,14 @@ fn bus_levels_row(ui: &mut Ui, cx: &mut Ctx<'_>, i: usize) {
 // !SECTION: Meter, fader and the side column
 
 // SECTION: Strip
-fn strip_column(ui: &mut Ui, cx: &mut Ctx<'_>, i: usize, height: f32) {
-    let collapsed = cx.strip_collapsed(i);
-    let w = if collapsed { PILLAR_W } else { STRIP_W };
-    let mut ui = column(
+fn strip_column(ui: &mut Ui, cx: &mut Ctx<'_>, i: usize, height: f32) -> Rect {
+    let shape = cx
+        .view
+        .motion
+        .shape(Target::Strip(i as u8), cx.strip_collapsed(i));
+    let (mut ui, rect) = column(
         ui,
-        w,
+        shape,
         height,
         &format!("Strip {} column", i + 1),
         theme::STRIP_BG,
@@ -1186,7 +1201,7 @@ fn strip_column(ui: &mut Ui, cx: &mut Ctx<'_>, i: usize, height: f32) {
     let ui = &mut ui;
     let cfg = cx.snap.strips[i].config;
 
-    if collapsed {
+    if shape.pillar {
         pillar(
             ui,
             cx,
@@ -1199,7 +1214,7 @@ fn strip_column(ui: &mut Ui, cx: &mut Ctx<'_>, i: usize, height: f32) {
                 mode: cfg.mode,
             },
         );
-        return;
+        return rect;
     }
 
     header(ui, cx, Target::Strip(i as u8), cfg.label.as_str());
@@ -1210,6 +1225,7 @@ fn strip_column(ui: &mut Ui, cx: &mut Ctx<'_>, i: usize, height: f32) {
 
     strip_knobs(ui, cx, i);
     strip_levels_row(ui, cx, i);
+    rect
 }
 
 /// IntelliPan: the pad of whichever panel the strip shows. All three always act; the tab at the
@@ -1461,12 +1477,14 @@ fn bus_summary(ui: &mut Ui, cx: &Ctx<'_>, i: usize) {
     resp.on_hover_text(bus_hint(cx.snap, cx.devices, i));
 }
 
-fn bus_column(ui: &mut Ui, cx: &mut Ctx<'_>, i: usize, height: f32) {
-    let collapsed = cx.bus_collapsed(i);
-    let w = if collapsed { PILLAR_W } else { STRIP_W };
-    let mut ui = column(
+fn bus_column(ui: &mut Ui, cx: &mut Ctx<'_>, i: usize, height: f32) -> Rect {
+    let shape = cx
+        .view
+        .motion
+        .shape(Target::Bus(i as u8), cx.bus_collapsed(i));
+    let (mut ui, rect) = column(
         ui,
-        w,
+        shape,
         height,
         &format!("Bus {} column", i + 1),
         theme::BUS_BG,
@@ -1477,7 +1495,7 @@ fn bus_column(ui: &mut Ui, cx: &mut Ctx<'_>, i: usize, height: f32) {
     // The expanded header and the pillar both say which bus this is, e.g. "A1 Speakers".
     let title = bus_title(cx.snap, i);
 
-    if collapsed {
+    if shape.pillar {
         pillar(
             ui,
             cx,
@@ -1490,7 +1508,7 @@ fn bus_column(ui: &mut Ui, cx: &mut Ctx<'_>, i: usize, height: f32) {
                 mode: cfg.mode,
             },
         );
-        return;
+        return rect;
     }
 
     header(ui, cx, Target::Bus(i as u8), &title);
@@ -1499,6 +1517,7 @@ fn bus_column(ui: &mut Ui, cx: &mut Ctx<'_>, i: usize, height: f32) {
     bus_summary(ui, cx, i);
     bus_knobs(ui, cx, i);
     bus_levels_row(ui, cx, i);
+    rect
 }
 // !SECTION: Bus
 

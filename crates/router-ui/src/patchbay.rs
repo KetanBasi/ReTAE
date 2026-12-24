@@ -2,7 +2,8 @@
 //!
 //! * A card is 52 px high: handle, kind badge, label, fader, Mute/Solo, expand arrow, and a
 //!   socket on its inner edge. The meter is the card's background.
-//! * Drag from a source socket to a bus socket to make the send; drag onto a bus it already
+//! * Drag from a source socket to a bus socket (or from a bus socket to a source socket, the same
+//!   thing the other way round) to make the send; drag onto a bus it already
 //!   feeds to remove it. Right-click a wire for its level; Shift+click or Ctrl+click removes it.
 //! * The down arrow opens the card's drawer in place (sources, send faders, pan); it unrolls and
 //!   the cards below move with it. "Inspector" opens the same inspector the strips view uses, in
@@ -66,10 +67,14 @@ pub struct PatchState {
     held_top: f32,
     /// The strip whose socket a new wire is being dragged from.
     wiring: Option<u8>,
+    /// The bus whose socket a new wire is being dragged from (the same gesture the other way round).
+    wiring_bus: Option<u8>,
     /// The wire whose gain is open: (strip, bus).
     pub selected: Option<(u8, u8)>,
     /// Where each bus socket was last frame: the targets of a wire being dropped.
     bus_sockets: Vec<(u8, Pos2)>,
+    /// The same for the source sockets, the targets of a wire pulled from a bus.
+    source_sockets: Vec<(u8, Pos2)>,
     /// A label being typed into.
     editing: Option<(Target, String)>,
     /// The visible part of the (sources, buses) columns last frame, scroll bars excluded.
@@ -167,7 +172,7 @@ impl<const N: usize> Cards<N> {
 impl PatchState {
     /// Is a card being dragged or a wire being pulled? (The tests ask.)
     pub fn busy(&self) -> bool {
-        self.held.is_some() || self.wiring.is_some()
+        self.held.is_some() || self.wiring.is_some() || self.wiring_bus.is_some()
     }
 }
 // !SECTION: State
@@ -270,10 +275,13 @@ pub fn patchbay(ui: &mut Ui, cx: &mut Ctx<'_>) {
     // The wire under the pointer, in the gap where a click picks it.
     let pointer = ui.input(|i| i.pointer.interact_pos());
     let hovered = pointer
-        .filter(|_| bg.hovered() && cx.view.patch.wiring.is_none())
+        .filter(|_| {
+            bg.hovered() && cx.view.patch.wiring.is_none() && cx.view.patch.wiring_bus.is_none()
+        })
         .and_then(|p| wire_at(cx, &sources, &buses, p));
     draw_wires(ui, cx, wires, &sources, &buses, hovered);
     cx.view.patch.bus_sockets = buses.clone();
+    cx.view.patch.source_sockets = sources.clone();
 
     // Clicking a wire picks or removes it; clicking empty space drops the selection.
     // ? `command` is Cmd on a Mac and the same as `ctrl` elsewhere.
@@ -295,6 +303,7 @@ pub fn patchbay(ui: &mut Ui, cx: &mut Ctx<'_>) {
     // ? otherwise leave a wire or a card stuck to the pointer.
     if !ui.input(|i| i.pointer.any_down()) {
         cx.view.patch.wiring = None;
+        cx.view.patch.wiring_bus = None;
         cx.view.patch.held = None;
     }
 }
@@ -382,7 +391,7 @@ fn wire_bar(ui: &mut Ui, cx: &mut Ctx<'_>, rect: Rect) {
         disconnect(cx, s, b);
     }
     if ui
-        .small_button(theme::icon::X)
+        .add(egui::Button::new(theme::close_x()).small())
         .on_hover_text("Close")
         .clicked()
     {
@@ -480,6 +489,27 @@ fn draw_wires(
                 SELECTED_COLOR.gamma_multiply(0.8)
             };
             painter.add(curve_shape(motion::wire(from, end), 3.0, color));
+        }
+    }
+    // ? The same wire pulled from a bus socket toward a source. It is still drawn source to bus
+    // ? (the curve leaves a source on its right and enters a bus on its left), so the end that
+    // ? follows the pointer is the source end.
+    if let Some(b) = cx.view.patch.wiring_bus {
+        if let (Some(&(_, to)), Some(p)) = (
+            buses.iter().find(|(i, _)| *i == b),
+            ui.input(|i| i.pointer.latest_pos()),
+        ) {
+            let snap_to = nearest_bus(&cx.view.patch.source_sockets, p);
+            let start = snap_to.map_or(p, |(_, at)| at);
+            let removes = snap_to.is_some_and(|(s, _)| {
+                cx.snap.strips[usize::from(s)].config.sends[usize::from(b)].enabled
+            });
+            let color = if removes {
+                theme::BAD
+            } else {
+                SELECTED_COLOR.gamma_multiply(0.8)
+            };
+            painter.add(curve_shape(motion::wire(start, to), 3.0, color));
         }
     }
 }
@@ -1225,13 +1255,29 @@ fn bus_card(ui: &mut Ui, cx: &mut Ctx<'_>, b: usize, rect: Rect, sockets: &mut V
     });
 
     let at = pos2(header.left(), header.center().y);
-    socket(
-        ui,
-        at,
-        ("pb-bus", b),
-        format!("Input socket bus {n}"),
-        false,
-    );
+    let lit = cx.view.patch.wiring_bus == Some(b as u8);
+    let sock = socket(ui, at, ("pb-bus", b), format!("Input socket bus {n}"), lit);
+    if sock.drag_started() {
+        cx.view.patch.wiring_bus = Some(b as u8);
+    }
+    if sock.drag_stopped() && cx.view.patch.wiring_bus == Some(b as u8) {
+        cx.view.patch.wiring_bus = None;
+        // ? Same result as dragging from the source to this bus: dropping on a source that
+        // ? already feeds it removes that connection.
+        if let Some(p) = ui.input(|inp| inp.pointer.interact_pos()) {
+            if let Some((s, _)) = nearest_bus(&cx.view.patch.source_sockets, p) {
+                let current = cx.snap.strips[usize::from(s)].config.sends[b];
+                cx.out.send(Command::Route {
+                    strip: s,
+                    bus: b as u8,
+                    send: RouteSend {
+                        enabled: !current.enabled,
+                        ..current
+                    },
+                });
+            }
+        }
+    }
     sockets.push((b as u8, at));
 
     // ? As on a source card: drawn while any of it is open, laid out at full size, clipped to

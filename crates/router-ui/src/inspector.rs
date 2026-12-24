@@ -27,12 +27,26 @@ const DRAWER_SCOPE: &str = "Inspector ";
 
 /// Draws the drawer and returns the room it takes.
 pub fn drawer(ui: &mut Ui, cx: &mut Ctx<'_>, t: Target, height: f32) -> Rect {
-    let width = if cx.narrow {
+    drawer_shown(ui, cx, t, height, None)
+}
+
+/// The same drawer, only `shown` points wide while it slides open or shut: it is laid out at its
+/// full width and cut off at `shown`, so it unrolls instead of squeezing its content.
+pub fn drawer_shown(
+    ui: &mut Ui,
+    cx: &mut Ctx<'_>,
+    t: Target,
+    height: f32,
+    shown: Option<f32>,
+) -> Rect {
+    let full = if cx.narrow {
         ui.available_width().max(DRAWER_W)
     } else {
         DRAWER_W
     };
+    let width = shown.map_or(full, |w| w.min(full));
     let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let laid = Rect::from_min_size(rect.min, vec2(full, height));
     let (kind, n) = match t {
         Target::Strip(i) => ("strip", usize::from(i) + 1),
         Target::Bus(i) => ("bus", usize::from(i) + 1),
@@ -42,13 +56,16 @@ pub fn drawer(ui: &mut Ui, cx: &mut Ctx<'_>, t: Target, height: f32) -> Rect {
         .rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
     let mut child = ui.new_child(
         UiBuilder::new()
-            .max_rect(rect.shrink(6.0))
+            .max_rect(laid.shrink(6.0))
             .layout(Layout::top_down(Align::LEFT)),
     );
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
     child.spacing_mut().item_spacing = vec2(6.0, 5.0);
     egui::ScrollArea::vertical()
         .id_salt(("inspector", kind, n))
         .auto_shrink([false, false])
+        // ? The bar always takes its room, so content does not shift when it would appear.
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .show_snapped(&mut child, |ui| match t {
             Target::Strip(i) => strip_inspector(ui, cx, i),
             Target::Bus(i) => bus_inspector(ui, cx, i),
@@ -60,7 +77,7 @@ fn title(ui: &mut Ui, cx: &mut Ctx<'_>, text: String) {
     ui.horizontal(|ui| {
         ui.heading(text);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let close = ui.add(Button::new(crate::theme::icon::X).small());
+            let close = ui.add(Button::new(crate::theme::close_x()).small());
             widgets::name(&close, WidgetType::Button, "Close inspector");
             if close.clicked() {
                 cx.view.drawer = None;
@@ -252,10 +269,8 @@ fn delete_button(ui: &mut Ui, cx: &mut Ctx<'_>, t: Target) {
         )),
     };
     if b.clicked() {
-        match t {
-            Target::Strip(_) => cx.delete_strip(idx),
-            Target::Bus(_) => cx.delete_bus(idx),
-        }
+        // ? Slides the column shut first and deletes when it is gone.
+        crate::console_motion::begin_delete(cx, t);
     }
 }
 

@@ -266,13 +266,9 @@ fn tick(ui: &mut Ui, name: String, value: &mut bool, width: f32) -> Response {
 
 fn clear_button(ui: &mut Ui, name: String) -> bool {
     let b = ui.add(
-        Button::new(
-            RichText::new(theme::icon::X)
-                .size(12.0)
-                .color(theme::TEXT_WEAK),
-        )
-        .min_size(vec2(18.0, FIELD_H))
-        .frame(false),
+        Button::new(theme::close_x().size(12.0).color(theme::TEXT_WEAK))
+            .min_size(vec2(18.0, FIELD_H))
+            .frame(false),
     );
     widgets::name(&b, WidgetType::Button, name);
     b.on_hover_text("Clear this row").clicked()
@@ -526,6 +522,9 @@ pub fn network(ui: &mut Ui, cx: &mut Ctx<'_>) {
     egui::ScrollArea::both()
         .id_salt("network")
         .auto_shrink([false, false])
+        // ? Bars always take their room: a bar that appeared only when the content overflowed
+        // ? narrowed everything by its width and moved every right-aligned or centred widget.
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .show_snapped(ui, |ui| {
             // ? Measured before anything is drawn: inside a sideways scroll area the width a row
             // ? takes would otherwise widen what the next table thinks it has.

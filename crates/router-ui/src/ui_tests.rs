@@ -40,6 +40,22 @@ fn harness_sized(fake: &Arc<FakeDaemon>, w: f32, h: f32) -> H {
     harness
 }
 
+/// Expert mode with the slides switched off (Rich, but no spring physics): a column folds, a
+/// drawer opens and a delete happens in the frame of the click. For the tests of what happens,
+/// not of how it moves.
+fn expert_still() -> (Arc<FakeDaemon>, H) {
+    let fake = FakeDaemon::new();
+    fake.edit(|s| {
+        s.ui.mode = UiMode::Expert;
+        s.ui.graphics = Some(GraphicsSettings {
+            card_spring_physics: false,
+            ..GraphicsSettings::RICH
+        });
+    });
+    let h = harness_sized(&fake, 1200.0, 720.0);
+    (fake, h)
+}
+
 /// A daemon already in Expert mode with the strips layout.
 fn expert() -> (Arc<FakeDaemon>, H) {
     let fake = FakeDaemon::new();
@@ -167,7 +183,7 @@ fn double_clicking_a_fader_goes_back_to_zero_db() {
 
 #[test]
 fn collapsing_a_strip_makes_it_a_pillar_with_whole_words() {
-    let (fake, mut h) = expert();
+    let (fake, mut h) = expert_still();
     assert_eq!(h.get_by_label("Strip 1 column").rect().width(), STRIP_W);
     h.get_by_label("Collapse strip 1").click();
     h.run_steps(3);
@@ -491,7 +507,7 @@ fn a_narrow_window_starts_with_pillars_and_full_width_inspectors() {
 
 #[test]
 fn the_inspector_edits_the_compressor_and_sends_one_dsp_command() {
-    let (fake, mut h) = expert();
+    let (fake, mut h) = expert_still();
     h.get_by_label("Open inspector strip 1").click();
     h.run_steps(3);
     assert!(h.query_by_label("Inspector strip 1").is_some());
@@ -888,7 +904,7 @@ fn a_touch_pad_scrolls_a_fader_in_the_same_steps() {
 
 #[test]
 fn folded_columns_keep_the_same_places_with_or_without_a_network_tag() {
-    let (fake, mut h) = expert();
+    let (fake, mut h) = expert_still();
     fake.edit(|s| {
         s.incoming[0].stream = Some(desk_row(0));
         s.strips[0].network_in = Some(0);
@@ -955,6 +971,91 @@ fn a_tall_console_window_shows_a_routing_overview_that_switches_sends() {
     let mut h = harness_sized(&fake, 1200.0, 640.0);
     h.run_steps(3);
     assert!(h.query_by_label("Overview strip 1 to bus 1").is_none());
+}
+
+/// The widths a named widget has over the next `frames` frames.
+fn widths_over(h: &mut H, label: &str, frames: usize) -> Vec<f32> {
+    (0..frames)
+        .map(|_| {
+            h.run_steps(1);
+            h.query_by_label(label).map_or(0.0, |w| w.rect().width())
+        })
+        .collect()
+}
+
+/// A slide: starts near `from`, ends at `to`, and shows at least `between` frames in between.
+fn assert_slides(w: &[f32], from: f32, to: f32, between: usize, what: &str) {
+    let (lo, hi) = (from.min(to) + 3.0, from.max(to) - 3.0);
+    let mid = w.iter().filter(|&&x| x > lo && x < hi).count();
+    assert!(
+        mid >= between,
+        "{what}: only {mid} frames in between: {w:?}"
+    );
+    assert!(
+        (w.last().copied().unwrap_or(-1.0) - to).abs() < 1.0,
+        "{what}: ends at {:?}, not {to}: {w:?}",
+        w.last()
+    );
+}
+
+#[test]
+fn the_inspector_drawer_slides_open_and_shut() {
+    let (_fake, mut h) = expert();
+    h.run_steps(3);
+    h.get_by_label("Open inspector strip 1").click();
+    let open = widths_over(&mut h, "Inspector strip 1", 60);
+    assert_slides(&open, 0.0, crate::inspector::DRAWER_W, 4, "opening");
+    h.get_by_label("Close inspector").click();
+    let shut = widths_over(&mut h, "Inspector strip 1", 60);
+    assert_slides(&shut, crate::inspector::DRAWER_W, 0.0, 4, "closing");
+}
+
+#[test]
+fn a_column_slides_to_a_pillar_and_back() {
+    let (_fake, mut h) = expert();
+    h.run_steps(3);
+    h.get_by_label("Collapse strip 1").click();
+    let fold = widths_over(&mut h, "Strip 1 column", 60);
+    assert_slides(&fold, STRIP_W, PILLAR_W, 4, "folding");
+    h.get_by_label("Expand strip 1").click();
+    let unfold = widths_over(&mut h, "Strip 1 column", 60);
+    assert_slides(&unfold, PILLAR_W, STRIP_W, 4, "unfolding");
+}
+
+#[test]
+fn deleting_a_column_slides_it_shut_and_then_deletes_it() {
+    for (kind, open, delete, column) in [
+        (
+            "strip",
+            "Open inspector strip 3",
+            "Delete strip 3",
+            "Strip 3 column",
+        ),
+        (
+            "bus",
+            "Open inspector bus 3",
+            "Delete bus 3",
+            "Bus 3 column",
+        ),
+    ] {
+        let (fake, mut h) = expert();
+        h.get_by_label(open).click();
+        h.run_steps(60);
+        h.get_by_label(delete).click();
+        assert!(resets(&fake).is_empty(), "{kind}: deleted before it slid");
+        let w = widths_over(&mut h, column, 80);
+        assert_slides(&w, STRIP_W, 0.0, 4, kind);
+        assert_eq!(resets(&fake).len(), 1, "{kind}: one reset when it is gone");
+    }
+}
+
+#[test]
+fn the_eco_profile_does_not_slide() {
+    let (_fake, mut h) = expert_still();
+    h.run_steps(3);
+    h.get_by_label("Collapse strip 1").click();
+    h.run_steps(2);
+    assert_eq!(h.get_by_label("Strip 1 column").rect().width(), PILLAR_W);
 }
 
 #[test]
@@ -1270,6 +1371,26 @@ fn a_card_has_mute_solo_and_a_fader_like_a_strip() {
     h.key_press(egui::Key::ArrowLeft);
     h.run_steps(2);
     assert!(!strip_gains(&fake, 0).is_empty(), "{:?}", fake.commands());
+}
+
+#[test]
+fn dragging_from_a_bus_socket_to_a_source_socket_does_the_same() {
+    let (fake, mut h) = patchbay();
+    let from = h.get_by_label("Input socket bus 3").rect().center();
+    let to = h.get_by_label("Output socket strip 2").rect().center();
+    drag(&mut h, from, to);
+    assert_eq!(routes(&fake), vec![(1, 2, true)], "{:?}", fake.commands());
+    assert!(fake.snapshot_now().strips[1].config.sends[2].enabled);
+    // Again from the bus removes it, as it does from the source.
+    pause(&mut h);
+    fake.clear_commands();
+    drag(&mut h, from, to);
+    assert_eq!(routes(&fake), vec![(1, 2, false)], "{:?}", fake.commands());
+    // Dropping on empty space does nothing.
+    pause(&mut h);
+    fake.clear_commands();
+    drag(&mut h, from, from + vec2(-5.0, 300.0));
+    assert!(routes(&fake).is_empty());
 }
 
 #[test]
@@ -2543,7 +2664,7 @@ fn drawing_the_equaliser_sends_nothing_even_at_the_limits() {
 
 #[test]
 fn the_inspector_shows_the_curve_and_leads_to_the_equaliser() {
-    let (fake, mut h) = expert();
+    let (fake, mut h) = expert_still();
     h.get_by_label("Open inspector bus 1").click();
     h.run_steps(3);
     assert!(h.query_by_label("EQ curve of bus 1").is_some());
@@ -3114,6 +3235,11 @@ fn nothing_in_the_network_view_or_inspector_waits_for_an_apply_button() {
     fake.edit(|s| {
         s.incoming[0].stream = Some(desk_row(0));
         s.strips[0].network_in = Some(0);
+        // ? Not the slide of the inspector: this test is about what is in it.
+        s.ui.graphics = Some(GraphicsSettings {
+            card_spring_physics: false,
+            ..GraphicsSettings::RICH
+        });
     });
     advance(&mut h, 1.0);
     assert!(h.query_all_by_label_contains("Apply").next().is_none());
@@ -3150,7 +3276,7 @@ fn both_tables_fit_a_900_by_600_window() {
 
 #[test]
 fn collapsed_columns_and_other_layouts_mark_network_streams() {
-    let (fake, mut h) = expert();
+    let (fake, mut h) = expert_still();
     fake.edit(|s| {
         s.outgoing[0].stream = Some(mix_row(0));
         s.outgoing[0].link = LinkState::Running;
@@ -3266,7 +3392,7 @@ fn resets(fake: &FakeDaemon) -> Vec<Command> {
 
 #[test]
 fn deleting_a_free_strip_hides_it_and_plus_brings_back_a_fresh_one() {
-    let (fake, mut h) = expert();
+    let (fake, mut h) = expert_still();
     h.get_by_label("Open inspector strip 3").click();
     h.run_steps(3);
     h.get_by_label("Delete strip 3").click();
@@ -3300,7 +3426,7 @@ fn deleting_a_free_strip_hides_it_and_plus_brings_back_a_fresh_one() {
 
 #[test]
 fn a_strip_with_a_source_the_first_strip_and_the_first_bus_cannot_be_deleted() {
-    let (fake, mut h) = expert();
+    let (fake, mut h) = expert_still();
     fake.edit(|s| s.strips[2].config.source = SourceEndpoint::LanIn(LanRxConfig::default()));
     advance(&mut h, 1.0);
     for (open, delete) in [
@@ -3323,7 +3449,7 @@ fn a_strip_with_a_source_the_first_strip_and_the_first_bus_cannot_be_deleted() {
 
 #[test]
 fn a_bus_in_use_is_not_deletable_until_its_route_is_off() {
-    let (fake, mut h) = expert();
+    let (fake, mut h) = expert_still();
     fake.edit(|s| s.strips[0].config.sends[1].enabled = true);
     advance(&mut h, 1.0);
     h.get_by_label("Open inspector bus 2").click();
@@ -3345,7 +3471,7 @@ fn a_bus_in_use_is_not_deletable_until_its_route_is_off() {
 
 #[test]
 fn a_hidden_strip_that_gets_a_source_shows_itself_again() {
-    let (fake, mut h) = expert();
+    let (fake, mut h) = expert_still();
     h.get_by_label("Open inspector strip 3").click();
     h.run_steps(3);
     h.get_by_label("Delete strip 3").click();
@@ -3358,7 +3484,7 @@ fn a_hidden_strip_that_gets_a_source_shows_itself_again() {
 
 #[test]
 fn deleted_columns_leave_the_matrix_too() {
-    let (_fake, mut h) = expert();
+    let (_fake, mut h) = expert_still();
     h.get_by_label("Open inspector strip 3").click();
     h.run_steps(3);
     h.get_by_label("Delete strip 3").click();
@@ -3372,7 +3498,7 @@ fn deleted_columns_leave_the_matrix_too() {
 
 #[test]
 fn fold_all_folds_every_column_and_unfold_all_opens_them() {
-    let (_fake, mut h) = expert();
+    let (_fake, mut h) = expert_still();
     h.get_by_label("Fold all strips and buses").click();
     h.run_steps(4);
     for name in [
@@ -3417,10 +3543,11 @@ fn a_tall_window_puts_the_buses_under_the_strips() {
 
 #[test]
 fn a_deleted_bus_loses_its_routing_button_on_every_strip() {
-    let (_fake, mut h) = expert();
+    let (_fake, mut h) = expert_still();
     assert!(h.query_by_label("Route strip 1 to bus 3").is_some());
     h.get_by_label("Open inspector bus 3").click();
-    h.run_steps(3);
+    // ? Long enough for the view to finish scrolling the drawer into reach.
+    h.run_steps(20);
     h.get_by_label("Delete bus 3").click();
     h.run_steps(4);
     assert!(h.query_by_label("Bus 3 column").is_none());
@@ -3681,6 +3808,49 @@ fn scroll_probe(
     h.ctx.set_pixels_per_point(ppp);
     h.run_steps(10);
     (h, seen)
+}
+
+#[test]
+fn the_far_end_of_a_scroll_area_is_on_a_whole_pixel_too() {
+    use crate::widgets::ShowSnapped as _;
+    for ppp in [1.0_f32, 1.25, 1.5] {
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(0.0_f32));
+        let log = seen.clone();
+        let mut h = Harness::builder()
+            .with_size(vec2(400.0, 200.0))
+            .build_ui(move |ui| {
+                let out = egui::ScrollArea::horizontal()
+                    .auto_shrink(false)
+                    .show_snapped(ui, |ui| {
+                        // ? A width that is not a whole number of pixels, as real content has.
+                        ui.set_width(1500.37);
+                        ui.label("content");
+                    });
+                *log.borrow_mut() = out.state.offset.x;
+            });
+        h.ctx.set_pixels_per_point(ppp);
+        h.run_steps(4);
+        let pos = Pos2::new(100.0, 60.0);
+        poke(&mut h, Event::PointerMoved(pos));
+        for _ in 0..60 {
+            poke(
+                &mut h,
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(-300.0, 0.0),
+                    modifiers: Modifiers::NONE,
+                },
+            );
+        }
+        h.run_steps(10);
+        let px = *seen.borrow() * ppp;
+        let frac = px - px.floor();
+        assert!(
+            frac < 1e-3 || (frac - 0.25).abs() < 1e-3,
+            "at {ppp}x the far end sits at {px} device pixels"
+        );
+        assert!(px > 100.0, "at {ppp}x the view did not scroll ({px})");
+    }
 }
 
 /// `pointer` for a harness that has no app in it.

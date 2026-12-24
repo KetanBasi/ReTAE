@@ -340,6 +340,8 @@ pub fn receive_streams(
 pub fn simple(ui: &mut Ui, cx: &mut Ctx<'_>) {
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
+        // ? The bar always takes its room, so content does not shift when it would appear.
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .show_snapped(ui, |ui| {
             // ? Stacked, not side by side: `horizontal_wrapped` put the second card at a stray x/y
             // ? offset and clipped it at the window edge (seen in a real window, not in kittest).
